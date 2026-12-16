@@ -1,0 +1,16 @@
+{
+  "version": "1.0.0",
+  "bias": -0.5,
+  "weights": {
+    "consecutiveFailures": 1.2,
+    "sameRegionEditCount": 0.6,
+    "turnsWithoutProgress": 0.7,
+    "prefixTokensPer10k": 0.15,
+    "isSubtask": -2.0,
+    "lastTestPassed": -1.5
+  },
+  "thresholds": {
+    "frontierScore": 1.4,
+    "standardScore": 0.2
+  }
+}

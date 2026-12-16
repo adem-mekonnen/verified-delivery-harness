@@ -1,0 +1,44 @@
+version: "1.0.0"
+name: "Copperline Engineering Routing Policy"
+
+tiers:
+  economy:
+    model: "openrouter/nvidia/nemotron-3.5-lightning:free"
+    default_effort: "low"
+  standard:
+    model: "groq/openai/gpt-oss-20b"
+    default_effort: "medium"
+  frontier:
+    model: "groq/openai/gpt-oss-120b"
+    default_effort: "medium"
+
+limits:
+  cost_ceiling_per_task_usd: 2.00
+  latency_target_ms: 8000
+
+path_floors:
+  - pattern: "(^|/)payments/"
+    minimum_tier: "frontier"
+    minimum_effort: "medium"
+    reason: "PCI / payment logic requires frontier verification"
+  - pattern: "(^|/)auth/"
+    minimum_tier: "frontier"
+    minimum_effort: "high"
+    reason: "Authentication / authorization requires frontier high-effort review"
+  - pattern: "(^|/)migrations/"
+    minimum_tier: "standard"
+    minimum_effort: "medium"
+    reason: "Schema migrations require at least standard tier"
+
+progression:
+  exploratory_turns_max: 2
+  step_up_consecutive_failures: 2
+  step_up_same_file_edits: 3
+  step_up_turns_without_progress: 3
+  step_down_on_clean_test: true
+  step_down_on_compaction: true
+
+caching:
+  expected_remaining_turns_default: 3
+  block_unamortized_downgrade: true
+  block_warm_upgrade_unless_forced: true

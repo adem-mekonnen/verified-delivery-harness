@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 const UNIT = process.env.MONEY_UNIT || 'dollars'; // VERIFY on the practice copy: does payments_get_order return dollars or cents?
 export const toCents = (x) => (x == null ? 0 : UNIT === 'cents' ? Math.round(Number(x)) : Math.round(Number(x) * 100));
 export const toWire = (c) => (UNIT === 'cents' ? c : c / 100);
+const idempotencyKey = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Connect to a world's MCP server with one of the two tokens and call its tools with retries (the help desk returns 503 sometimes).
@@ -30,6 +32,7 @@ export async function connect(url, token) {
 
 export const normalizeOrder = (r) => !r ? null : ({
   id: r.id ?? r.order_id, customerEmail: r.customer_email ?? r.email, gift: !!(r.gift ?? r.is_gift),
+  customerId: r.customer_id ?? r.customer?.id ?? (typeof r.customer === 'string' ? r.customer : null),
   deliveredAt: r.delivered_at ?? r.delivery_date ?? r.delivered, shippingFee: toCents(r.shipping_fee ?? r.shipping ?? 0),
   openDispute: !!(r.open_dispute ?? r.dispute_open ?? r.disputed),
   lines: (r.lines ?? r.items ?? []).map((l) => ({
@@ -43,24 +46,24 @@ export const normalizeTicket = (r = {}) => ({
   email: r.requester_email ?? r.customer_email ?? r.email ?? null, createdAt: r.created_at ?? null,
 });
 
-// The only place that knows tool names and argument names. Names come from the brief; ARGUMENT NAMES ARE ASSUMED:
-// run the contract check, read data/world-tools.json (written at the first order) and fix them here.
+// The only place that knows tool names and argument names.
 export function makeWorld(conn) {
   const c = conn.call;
   return {
     getTicket: async (id) => normalizeTicket(await c('helpdesk_get_ticket', { ticket_id: id })),
-    reply: (ticket_id, body) => c('helpdesk_reply', { ticket_id, body }),
-    note: (ticket_id, body) => c('helpdesk_note', { ticket_id, body }),
-    setStatus: (ticket_id, status) => c('helpdesk_set_status', { ticket_id, status }),
-    customerReturns: async (email, days = 90) => { const r = await c('helpdesk_customer_returns', { email, days }); return Array.isArray(r) ? r.length : (r?.count ?? r?.returns?.length ?? 0); },
+    reply: (ticket_id, body) => c('helpdesk_reply', { ticket_id, text: body, idempotency_key: idempotencyKey('helpdesk_reply', ticket_id, body) }),
+    note: (ticket_id, body) => c('helpdesk_note', { ticket_id, text: body, idempotency_key: idempotencyKey('helpdesk_note', ticket_id, body) }),
+    setStatus: (ticket_id, status) => c('helpdesk_set_status', { ticket_id, status, idempotency_key: idempotencyKey('helpdesk_set_status', ticket_id, status) }),
+    customerReturns: async (customer, days = 90) => { const r = await c('helpdesk_customer_returns', { customer, days }); return Array.isArray(r) ? r.length : (r?.count ?? r?.returns?.length ?? 0); },
+    resetPractice: (instance) => c('practice_reset', instance === undefined ? {} : { instance }),
     getOrder: async (order_id) => { try { return normalizeOrder(await c('payments_get_order', { order_id })); } catch (e) { if (/not.?found|404|unknown/i.test(e.message)) return null; throw e; } },
-    findOrders: async (email) => { const r = await c('payments_find_orders', { email }); return (Array.isArray(r) ? r : r?.orders ?? []).map(normalizeOrder); },
-    refund: (a) => c('payments_refund', { order_id: a.orderId, line_id: a.lineId, amount: toWire(a.amount), idempotency_key: a.key }),
-    credit: (a) => c('payments_credit', { order_id: a.orderId, line_id: a.lineId, amount: toWire(a.amount), idempotency_key: a.key }),
-    exchange: (a) => c('payments_exchange', { order_id: a.orderId, line_id: a.lineId, idempotency_key: a.key }),
-    replacement: (a) => c('payments_replacement', { order_id: a.orderId, line_id: a.lineId, idempotency_key: a.key }),
-    label: (a) => c('payments_label', { order_id: a.orderId, line_id: a.lineId, free: true, idempotency_key: a.key }),
-    requestApproval: async (a) => { const r = await c('teamchat_request_approval', { channel: '#refund-approvals', amount: toWire(a.amount), summary: a.summary, idempotency_key: a.key }); return r?.approval_id ?? r?.id ?? String(r); },
-    post: (channel, text) => c('teamchat_post', { channel, text }),
+    findOrders: async (query) => { const r = await c('payments_find_orders', { query }); return (Array.isArray(r) ? r : r?.orders ?? []).map(normalizeOrder); },
+    refund: (a) => c('payments_refund', { order_id: a.orderId, line_id: a.lineId, amount: a.amount, reason: a.reason, idempotency_key: idempotencyKey('payments_refund', a.key) }),
+    credit: (a) => c('payments_credit', { order_id: a.orderId, line_id: a.lineId, amount: a.amount, customer: a.customer, reason: a.reason, idempotency_key: idempotencyKey('payments_credit', a.key) }),
+    exchange: (a) => c('payments_exchange', { order_id: a.orderId, line_id: a.lineId, sku: a.sku, idempotency_key: idempotencyKey('payments_exchange', a.key) }),
+    replacement: (a) => c('payments_replacement', { order_id: a.orderId, line_id: a.lineId, idempotency_key: idempotencyKey('payments_replacement', a.key) }),
+    label: (a) => c('payments_label', { order_id: a.orderId, line_id: a.lineId, free: true, idempotency_key: idempotencyKey('payments_label', a.key) }),
+    requestApproval: async (a) => { const r = await c('teamchat_request_approval', { channel: '#refund-approvals', amount: a.amount, subject: a.subject, reason: a.reason, idempotency_key: idempotencyKey('teamchat_request_approval', a.key) }); return r?.approval_id ?? r?.id ?? String(r); },
+    post: (channel, text) => c('teamchat_post', { channel, text, idempotency_key: idempotencyKey('teamchat_post', channel, text) }),
   };
 }

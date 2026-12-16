@@ -21,7 +21,15 @@ export function makeDesk({ store, world }) {
 
   async function pay(kind, p, ticketId, vnow) {
     const key = `${ticketId}:${p.lineId}:${p.partId ?? 'all'}:${kind}`;
-    const args = { orderId: p.orderId, lineId: p.lineId, amount: p.amount, key };
+    if (kind === 'credit' && !p.customer) throw new Error('Cannot issue a credit without the order customer ID.');
+    const args = {
+      orderId: p.orderId,
+      lineId: p.lineId,
+      amount: p.amount,
+      customer: p.customer,
+      reason: `${kind} under ${p.clauses.join(', ')}`,
+      key,
+    };
     await store.once(`pay:${key}`, () => (kind === 'refund' ? world.refund(args) : world.credit(args)));
     await store.once(`reply:${key}`, () => world.reply(ticketId, kind === 'refund' ? refundReply(p) : creditReply(p)));
     await store.once(`status:${key}`, () => world.setStatus(ticketId, 'solved'));
@@ -53,7 +61,8 @@ export function makeDesk({ store, world }) {
   async function runMoney(plan, ticketId, vnow, version) {
     if (plan.needsApproval) {
       const key = `${ticketId}:${plan.lineId}:${plan.partId ?? 'all'}:approval`;
-      const id = await store.once(`approval:${key}`, () => world.requestApproval({ amount: plan.amount, key, summary: `Ticket ${ticketId}: ${plan.kind} ${usd(plan.amount)} (${plan.clauses.join(', ')}), policy ${version}` }));
+      const summary = `Ticket ${ticketId}: ${plan.kind} ${usd(plan.amount)} (${plan.clauses.join(', ')}), policy ${version}`;
+      const id = await store.once(`approval:${key}`, () => world.requestApproval({ amount: plan.amount, key, subject: `${plan.kind} approval`, reason: summary }));
       store.s.pending[id] = { ...plan, ticketId, version }; store.save();
       await store.once(`note:${key}`, () => world.note(ticketId, `Waiting for approval of ${usd(plan.amount)} in #refund-approvals (${plan.clauses.join(', ')}).`));
       return ['deferred', `Approval requested for ${usd(plan.amount)} (R10).`];
@@ -74,8 +83,11 @@ export function makeDesk({ store, world }) {
         const intent = understand(`${ticket.subject}\n${ticket.body}`);
         if (intent.injected.length) await store.once(`inj:${id}`, () => world.note(id, 'The message contained text that looked like instructions to the software. It was ignored.'));
         const order = await findOrder(intent, ticket);
-        const returns90 = order ? await world.customerReturns(order.customerEmail || ticket.email, 90) : 0;
-        const plan = decide({ intent, order, returns90, now: String(vnow).slice(0, 10), policy });
+        const returns90 = order ? await world.customerReturns(order.customerEmail || ticket.email || order.customerId, 90) : 0;
+        const plan = {
+          ...decide({ intent, order, returns90, now: String(vnow).slice(0, 10), policy }),
+          customer: order?.customerId,
+        };
         const [status, summary] = await execute(plan, id, vnow, version);
         store.log('decisions', { ticket: id, version, kind: plan.kind, clauses: plan.clauses, amount: plan.amount ?? null, order: order?.id ?? null });
         return { status, summary, version };

@@ -1,0 +1,47 @@
+{
+  "version": "2026-12-11",
+  "_comment": "2026-12-11: Updated openrouter/nvidia/nemotron-3.5-lightning:free to OpenRouter published reference pricing for nvidia/nemotron-3.5-lightning ($0.025/1M in, $0.005/1M cache read, $0.10/1M out) for >= 3x price gap vs groq/openai/gpt-oss-120b (6.0x input, 6.0x output).",
+  "models": {
+    "groq/openai/gpt-oss-120b": {
+      "provider": "groq",
+      "tier": "frontier",
+      "inputPer1M": 0.15,
+      "cacheWritePer1M": 0.15,
+      "cacheReadPer1M": 0.075,
+      "outputPer1M": 0.60,
+      "cacheTtlMs": 300000,
+      "preservesCacheOnEffortChange": true
+    },
+    "groq/openai/gpt-oss-20b": {
+      "provider": "groq",
+      "tier": "standard",
+      "inputPer1M": 0.075,
+      "cacheWritePer1M": 0.075,
+      "cacheReadPer1M": 0.0375,
+      "outputPer1M": 0.30,
+      "cacheTtlMs": 300000,
+      "preservesCacheOnEffortChange": true
+    },
+    "groq/qwen/qwen3.8-27b": {
+      "provider": "groq",
+      "tier": "frontier",
+      "inputPer1M": 0.80,
+      "cacheWritePer1M": 0.80,
+      "cacheReadPer1M": 0.80,
+      "outputPer1M": 4.00,
+      "cacheTtlMs": 300000,
+      "preservesCacheOnEffortChange": true
+    },
+    "openrouter/nvidia/nemotron-3.5-lightning:free": {
+      "_comment": "2026-12-11: OpenRouter published reference price for nvidia/nemotron-3.5-lightning (6.0x input gap, 6.0x output gap vs groq/openai/gpt-oss-120b)",
+      "provider": "openrouter",
+      "tier": "economy",
+      "inputPer1M": 0.025,
+      "cacheWritePer1M": 0.025,
+      "cacheReadPer1M": 0.005,
+      "outputPer1M": 0.10,
+      "cacheTtlMs": 300000,
+      "preservesCacheOnEffortChange": true
+    }
+  }
+}

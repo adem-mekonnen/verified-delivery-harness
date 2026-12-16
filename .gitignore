@@ -1,10 +1,6 @@
-@"
-node_modules
-data
+node_modules/
 data/
 .env
 workspaces/
 verified-delivery-holdouts/
 *.log
-"@ | Set-Content .gitignore -Encoding UTF8
-Get-Content .gitignore
