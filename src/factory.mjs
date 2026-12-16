@@ -1,5 +1,5 @@
 import { execSync } from 'node:child_process';
-import { connect } from './world.mjs';
+import { connect, inferMoneyUnit, inferWireUnit, validateWorldTools } from './world.mjs';
 import { decide, POLICIES } from './policy.mjs';
 import { understand } from './understand.mjs';
 import { makeDesk } from './desk.mjs';
@@ -32,9 +32,10 @@ export function selfTest(version) {
   if (!ok) throw new Error(`self-test failed for ${version}: ${JSON.stringify(d)}`);
 }
 
-export function makeFactory({ store, makeWorld = async (w, token) => (await import('./world.mjs')).makeWorld(await connect(w.mcp_url, token)), describeInfo, connectWorld = connect }) {
+export function makeFactory({ store, makeWorld = async (w, token, opts) => (await import('./world.mjs')).makeWorld(await connect(w.mcp_url, token), opts), describeInfo, connectWorld = connect }) {
   const inflight = new Map();
   const runningOrders = new Set();
+  const ticketLocks = new Map();
   const status = (orderId) => store.s.orders[orderId] ?? { state: 'queued' };
   const set = (orderId, patch) => { store.s.orders[orderId] = { ...status(orderId), ...patch }; store.save(); };
   const stage = (o, name, fn) => (async () => { const t = Date.now(); let outcome = 'ok'; try { return await fn(); } catch (e) { outcome = 'failed: ' + e.message; throw e; } finally { store.ledger({ product: PRODUCT, order: o.order_id, stage: name, harness: 'none (deterministic code)', model: 'none', tokens: 0, cost_usd: 0, ms: Date.now() - t, outcome, commit: sha() }); } })();
@@ -57,18 +58,58 @@ export function makeFactory({ store, makeWorld = async (w, token) => (await impo
     const conn = await connectWorld(o.world.mcp_url, o.world.factory_token);
     try {
       set(o.order_id, { state: 'discovering', stage: 'discovery', note: 'asking the client\'s people' });
+      let tools = [];
+      let moneyUnit = process.env.MONEY_UNIT || 'dollars';
+      let wireUnit = 'cents';
       await stage(o, 'discovery', async () => {
-        store.log('world-tools', { tools: (await conn.listTools()).map((t) => ({ name: t.name, inputSchema: t.inputSchema })) });
+        tools = await conn.listTools();
+        store.log('world-tools', { order: o.order_id, run_id: o.run_id, client: o.client_name, tools: tools.map((t) => ({ name: t.name, inputSchema: t.inputSchema })) });
+        const mismatches = validateWorldTools(tools);
+        if (mismatches.length) {
+          console.error('World tool schema mismatches:', mismatches.map((m) => m.error).join('; '));
+          store.log('errors', { order: o.order_id, run_id: o.run_id, stage: 'schema_check', mismatches });
+        }
         const brief = await conn.call('view');
         store.log('conversations', { order: o.order_id, view: brief });
-        const people = Array.isArray(brief?.people) ? brief.people : [];
+        const snippets = [JSON.stringify(brief ?? {})];
+        const people = [brief?.personas, brief?.people, brief?.data?.personas].find(Array.isArray) ?? [];
         for (const person of people) {
           const personaId = person.persona_id ?? person.id ?? person.personaId ?? person.slug;
           if (!personaId) continue;
           for (const question of PEOPLE_QUESTIONS[personaId] ?? ['What should the software know about your part of the work that the request does not say?']) {
             const answer = await conn.call('ask_person', { persona_id: personaId, question });
             store.log('conversations', { order: o.order_id, person: personaId, question, answer });
+            snippets.push(JSON.stringify(answer ?? {}));
           }
+        }
+        const toolNames = new Set(tools.map((t) => t.name));
+        let sampleOrder = null;
+        if (toolNames.has('payments_find_orders')) {
+          for (const query of ['ORD', '@', 'a']) {
+            try {
+              const found = await conn.call('payments_find_orders', { query });
+              const list = Array.isArray(found) ? found : (found?.orders ?? []);
+              if (list.length) { sampleOrder = list[0]; break; }
+            } catch {}
+          }
+        }
+        if (toolNames.has('payments_get_order')) {
+          const discoveredIds = snippets.join(' ').match(/\bORD-\d+\b/g) ?? [];
+          const candidates = [...new Set([sampleOrder?.id, sampleOrder?.order_id, ...discoveredIds, 'ORD-1001', 'ORD-1002', 'ORD-1'].filter(Boolean))];
+          for (const order_id of candidates) {
+            try {
+              const ord = await conn.call('payments_get_order', { order_id });
+              if (ord && typeof ord === 'object') { sampleOrder = ord; break; }
+            } catch {}
+          }
+        }
+        if (tools.length) {
+          moneyUnit = inferMoneyUnit(sampleOrder, tools);
+          wireUnit = inferWireUnit(tools);
+          store.log('world-probe', { order: o.order_id, sample_order_id: sampleOrder?.id ?? sampleOrder?.order_id ?? null, sample_order: sampleOrder, moneyUnit, wireUnit });
+        }
+        if (toolNames.has('practice_reset')) {
+          try { await conn.call('practice_reset', {}); } catch (e) { store.log('errors', { order: o.order_id, stage: 'practice_reset', error: String(e.message ?? e) }); }
         }
       });
       set(o.order_id, { state: 'testing', stage: 'self-test', note: 'checking the policy code' });
@@ -76,7 +117,7 @@ export function makeFactory({ store, makeWorld = async (w, token) => (await impo
       set(o.order_id, { state: 'deploying', stage: 'release', note: 'releasing 1.0.0' });
       const release = { product_id: PRODUCT, version: '1.0.0', repo_url: process.env.REPO_URL || 'https://github.com/adem-mekonnen/verified-delivery-harness', commit_sha: sha(), notes: 'Deterministic policy engine v1.0.0 (returns policy v1).' };
       await stage(o, 'deploy', () => conn.call('mark_build_complete', { order_id: o.order_id, release }));
-      store.s.products[PRODUCT] = { world: o.world, version: '1.0.0' }; store.save();
+      store.s.products[PRODUCT] = { world: o.world, version: '1.0.0', moneyUnit, wireUnit }; store.save();
       set(o.order_id, { state: 'live', stage: 'live', note: 'serving', release });
     } catch (e) { set(o.order_id, { state: 'failed', note: String(e.message) }); store.log('errors', { order: o.order_id, error: String(e.stack) }); } finally { conn.close?.(); }
   }
@@ -107,6 +148,20 @@ export function makeFactory({ store, makeWorld = async (w, token) => (await impo
         if (existing.state === 'queued') launchOrder(o);
         return { accepted: true, product_id: existing.product_id ?? PRODUCT, message: 'Order already received.' };
       }
+      if (o.kind === 'new_product' && isValidWorldUrl(o.world?.mcp_url) && (!o.run_id || o.run_id !== store.s.run_id)) {
+        if (store.resetRun) store.resetRun(o.run_id);
+        else {
+          store.s.run_id = o.run_id ?? null;
+          store.s.products = {};
+          store.s.deliveries = {};
+          store.s.actions = {};
+          store.s.pending = {};
+          store.s.events = {};
+          store.s.relay_results = {};
+          store.s.policy = { active: '1.0.0', effectiveAt: null, history: [] };
+          store.save();
+        }
+      }
       const product_id = o.kind === 'change' ? (o.product_id || PRODUCT) : PRODUCT;
       store.s.orders[o.order_id] = { state: 'queued', product_id, kind: o.kind, run_id: o.run_id }; store.save();
       store.log('orders', { order: o.order_id, kind: o.kind, request_text: o.request_text, virtual_now: o.virtual_now });
@@ -130,8 +185,8 @@ export function makeFactory({ store, makeWorld = async (w, token) => (await impo
           store.log('deliveries', { ...out, product_id: d.product_id, kind: d.kind, virtual_now: d.virtual_now });
           return out;
         }
-        const world = await makeWorld(product.world, product.world.app_token);
-        const desk = makeDesk({ store, world });
+        const world = await makeWorld(product.world, product.world.app_token, { moneyUnit: product.moneyUnit, wireUnit: product.wireUnit });
+        const desk = makeDesk({ store, world, ticketLocks });
         let r;
         if (d.kind === 'ticket.created') r = await desk.ticketCreated(d.payload, d.virtual_now);
         else if (d.kind === 'approval.decided') r = await desk.approvalDecided(d.payload ?? {}, d.virtual_now);

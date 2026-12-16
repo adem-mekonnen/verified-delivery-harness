@@ -32,6 +32,26 @@ const unwrapItem = (value) => {
 };
 
 const firstDefined = (...values) => values.find((value) => value !== undefined && value !== null);
+const headerValue = (headers, name) => {
+  if (!headers || typeof headers !== 'object') return undefined;
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return undefined;
+};
+const parseBody = (val) => {
+  if (val && typeof val === 'object' && !Array.isArray(val)) return val;
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+};
 const sensitiveField = /(?:secret|token|key|password|authorization|signature|credential)/i;
 
 export function redactRelayItem(value, relayKey) {
@@ -51,7 +71,7 @@ export function redactRelayItem(value, relayKey) {
   return value;
 }
 
-export function makeRelay({ relayKey = process.env.RELAY_KEY, store = openStore(), makeWorld, describeInfo, relayUrl = RELAY_URL } = {}) {
+export function makeRelay({ relayKey = process.env.RELAY_KEY, store = openStore(), makeWorld, describeInfo, relayUrl = RELAY_URL, connectClient, maxConcurrent = 4 } = {}) {
   if (!relayKey) throw new Error('Set RELAY_KEY (shown for the Sim Hours relay endpoint).');
 
   const { factory } = createApp({ store, makeWorld, describeInfo });
@@ -62,28 +82,40 @@ export function makeRelay({ relayKey = process.env.RELAY_KEY, store = openStore(
   const dedupeKey = (item) => {
     const args = item?.args && typeof item.args === 'object' ? item.args : {};
     const payload = item?.payload && typeof item.payload === 'object' ? item.payload : {};
+    const runId = firstDefined(item?.run_id, args.run_id);
+    const runPrefix = runId !== undefined && runId !== null && String(runId).length ? `${String(runId)}:` : '';
     if (item?.kind === 'call') {
       const name = item.tool ?? item.name;
       if (name === 'submit_order' || name === 'submitOrder') {
         const orderId = firstDefined(item.order_id, args.order_id);
         if (orderId === undefined || orderId === null) return null;
-        const runId = firstDefined(item.run_id, args.run_id);
-        const scope = runId === undefined ? String(orderId) : `${String(runId)}:${String(orderId)}`;
+        const scope = runPrefix ? `${runPrefix}${String(orderId)}` : String(orderId);
         return [`call:submit_order:${scope}`];
       }
       if (name === 'deliver') {
         const requestId = firstDefined(item.request_id, args.request_id);
-        return requestId === undefined || requestId === null ? null : [`call:${name}:${String(requestId)}`];
+        return requestId === undefined || requestId === null ? null : [`call:${name}:${runPrefix}${String(requestId)}`];
       }
       return null;
     }
     if (item?.kind !== 'webhook') return null;
+    const body = parseBody(firstDefined(item?.body, item?.raw_body, args.body));
+    const webhookId = firstDefined(
+      headerValue(item?.headers, 'webhook-id'),
+      headerValue(args?.headers, 'webhook-id'),
+      item?.['webhook-id'],
+      item?.webhook_id,
+      body['webhook-id'],
+      body.webhook_id,
+      payload['webhook-id'],
+      payload.webhook_id,
+    );
     const ids = [
-      firstDefined(item?.['webhook-id'], item?.webhook_id, payload['webhook-id'], payload.webhook_id),
+      webhookId,
       firstDefined(item?.request_id, args.request_id, payload.request_id),
       firstDefined(item?.order_id, args.order_id, payload.order_id),
     ].filter((id) => id !== undefined && id !== null && String(id).length);
-    return ids.length ? ids.map((id) => `webhook:${String(id)}`) : null;
+    return ids.length ? ids.map((id) => `webhook:${runPrefix}${String(id)}`) : null;
   };
 
   const cachedResult = (keys) => {
@@ -122,35 +154,77 @@ export function makeRelay({ relayKey = process.env.RELAY_KEY, store = openStore(
   };
 
   const webhookResult = async (item) => {
+    store.log('webhooks', redactRelayItem(item, relayKey));
     const args = item.args && typeof item.args === 'object' ? item.args : {};
+    const body = parseBody(firstDefined(item.body, item.raw_body, args.body));
     const payload = item.payload && typeof item.payload === 'object'
       ? item.payload
       : args.payload && typeof args.payload === 'object'
         ? args.payload
-        : {};
-    const kind = String(item.event ?? item.kind_name ?? item.type ?? args.kind ?? payload.kind ?? '');
-    const webhookKind = kind === 'approval.decided' || kind === 'refund.settled'
-      ? kind
-      : payload.event_type === 'approval.decided' || payload.event_type === 'refund.settled'
-        ? payload.event_type
-        : '';
-
-    if (!webhookKind) throw new Error('Unknown webhook kind');
-
-    const requestId = firstDefined(
-      item.request_id,
-      args.request_id,
-      payload.request_id,
+        : body;
+    const webhookId = firstDefined(
+      headerValue(item.headers, 'webhook-id'),
+      headerValue(args.headers, 'webhook-id'),
       item['webhook-id'],
       item.webhook_id,
-      `${webhookKind}:${item['webhook-id'] || item.webhook_id || payload.event_id || payload.id || 'unknown'}`
+      body['webhook-id'],
+      body.webhook_id,
+      payload['webhook-id'],
+      payload.webhook_id,
     );
+    const kind = String(firstDefined(
+      body.type,
+      body.event,
+      body.event_type,
+      item.event,
+      item.kind_name,
+      item.type,
+      args.kind,
+      payload.type,
+      payload.kind,
+      payload.event_type,
+      '',
+    ));
+    const webhookKind = kind === 'approval.decided' || kind === 'refund.settled' ? kind : '';
+
+    if (!webhookKind) throw new Error(`Unknown webhook kind: ${kind}`);
+
+    const data = body.data && typeof body.data === 'object'
+      ? body.data
+      : payload.data && typeof payload.data === 'object'
+        ? payload.data
+        : payload;
+    const virtualNow = firstDefined(
+      item.virtual_now,
+      args.virtual_now,
+      body.timestamp,
+      payload.timestamp,
+      payload.virtual_now,
+      item.sent_at,
+      new Date().toISOString(),
+    );
+    const requestId = firstDefined(
+      webhookId,
+      item.request_id,
+      args.request_id,
+      data.request_id,
+      payload.request_id,
+      `${webhookKind}:${data.event_id || data.id || payload.event_id || payload.id || 'unknown'}`,
+    );
+    const deliverPayload = {
+      ...payload,
+      ...data,
+      ...(body.type ? { type: body.type } : {}),
+      ...(body.timestamp ? { timestamp: body.timestamp } : {}),
+      ...(body.data && typeof body.data === 'object' ? { data: body.data } : {}),
+      ...(webhookId ? { 'webhook-id': webhookId, event_id: webhookId } : {}),
+    };
     return factory.deliver({
-      product_id: firstDefined(item.product_id, args.product_id, payload.product_id, 'refund-desk'),
+      product_id: firstDefined(item.product_id, args.product_id, data.product_id, payload.product_id, 'refund-desk'),
       request_id: String(requestId),
       kind: webhookKind,
-      virtual_now: firstDefined(item.virtual_now, args.virtual_now, payload.virtual_now, new Date().toISOString()),
-      payload: firstDefined(item.payload, args.payload, payload),
+      virtual_now: String(virtualNow),
+      payload: deliverPayload,
     });
   };
 
@@ -212,6 +286,11 @@ export function makeRelay({ relayKey = process.env.RELAY_KEY, store = openStore(
   let transport;
 
   const connect = async () => {
+    if (connectClient) {
+      client = await connectClient();
+      console.log('relay connected');
+      return;
+    }
     setGlobalDispatcher(relayDispatcher);
     client = new Client({ name: 'verified-delivery-harness-relay', version: '0.1.0' });
     transport = new StreamableHTTPClientTransport(new URL(relayUrl), {
@@ -242,21 +321,11 @@ export function makeRelay({ relayKey = process.env.RELAY_KEY, store = openStore(
       try {
         await connect();
         lastReconnectError = undefined;
-        while (running) {
-          let item = null;
-          let messageId = null;
+        const inFlight = new Set();
+        const activeIds = new Set();
+        const handleItem = async (item, messageId, pollMs) => {
+          const startedAt = Date.now();
           try {
-            const pollStartedAt = Date.now();
-            const next = await callTool('endpoint_inbox_next', { wait_s: 5 });
-            const pollMs = Date.now() - pollStartedAt;
-            reconnectAttempt = 0;
-            item = unwrapItem(next);
-            if (!item) continue;
-            console.log('RAW RELAY ITEM:', JSON.stringify(redactRelayItem(item, relayKey), null, 2));
-            messageId = firstDefined(item.message_id, item.id, item.message?.id);
-            if (!messageId) throw new Error('Inbox item is missing message_id');
-
-            const startedAt = Date.now();
             console.log('RELAY INBOX ITEM:', JSON.stringify({
               kind: item.kind,
               tool: item.tool ?? item.name,
@@ -267,9 +336,6 @@ export function makeRelay({ relayKey = process.env.RELAY_KEY, store = openStore(
             const processedAt = Date.now();
             const reply = await callTool('endpoint_reply', { message_id: messageId, output });
             const repliedAt = Date.now();
-            void callTool('endpoint_inbox_ack', { message_id: messageId })
-              .then((ack) => console.log('RELAY ACK RESULT:', JSON.stringify({ status: ack?.status })))
-              .catch((error) => console.error('relay inbox acknowledgement failed:', error?.name || 'Error'));
             console.log('RELAY ITEM RESULT:', JSON.stringify({
               kind: item.kind,
               tool: item.tool ?? item.name,
@@ -279,14 +345,42 @@ export function makeRelay({ relayKey = process.env.RELAY_KEY, store = openStore(
               elapsed_ms: Date.now() - startedAt,
             }));
           } catch (error) {
-            if (!messageId) throw error;
             try {
               await callTool('endpoint_reply', { message_id: messageId, error: String(error?.message || error) });
             } catch (replyError) {
-              console.error('relay reply failed:', replyError);
-              throw replyError;
+              console.error('relay reply failed:', redactRelayItem(String(replyError?.message || replyError), relayKey));
             }
+          } finally {
+            activeIds.delete(messageId);
           }
+        };
+
+        try {
+          while (running) {
+            if (inFlight.size >= maxConcurrent) {
+              await Promise.race(inFlight);
+              continue;
+            }
+            const pollStartedAt = Date.now();
+            const next = await callTool('endpoint_inbox_next', { wait_s: 5 });
+            const pollMs = Date.now() - pollStartedAt;
+            reconnectAttempt = 0;
+            const item = unwrapItem(next);
+            if (!item) continue;
+            console.log('RAW RELAY ITEM:', JSON.stringify(redactRelayItem(item, relayKey), null, 2));
+            const messageId = firstDefined(item.message_id, item.id, item.message?.id);
+            if (!messageId) throw new Error('Inbox item is missing message_id');
+
+            const ack = await callTool('endpoint_inbox_ack', { message_id: messageId });
+            console.log('RELAY ACK RESULT:', JSON.stringify({ status: ack?.status }));
+
+            if (activeIds.has(messageId)) continue;
+            activeIds.add(messageId);
+            const task = handleItem(item, messageId, pollMs).finally(() => inFlight.delete(task));
+            inFlight.add(task);
+          }
+        } finally {
+          if (inFlight.size) await Promise.allSettled(inFlight);
         }
       } catch (error) {
         if (!running) break;
@@ -310,10 +404,14 @@ export function makeRelay({ relayKey = process.env.RELAY_KEY, store = openStore(
     }
   };
 
+  let dispatcherClosed = false;
   const stop = async () => {
     running = false;
     await client?.close?.();
-    await relayDispatcher.close();
+    if (!dispatcherClosed) {
+      dispatcherClosed = true;
+      await relayDispatcher.close().catch(() => {});
+    }
   };
 
   return { processItem, run, stop, factory, store };

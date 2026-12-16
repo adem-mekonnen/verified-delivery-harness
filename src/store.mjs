@@ -7,12 +7,14 @@ export function openStore(dir = process.env.DATA_DIR || './data', rootDir = proc
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'state.json');
   let s = {
+    run_id: null,
     orders: {},
     products: {},
     deliveries: {},
     actions: {},
     pending: {},
     events: {},
+    relay_results: {},
     policy: { active: '1.0.0', effectiveAt: null, history: [] },
   };
   if (fs.existsSync(file)) {
@@ -89,6 +91,19 @@ export function openStore(dir = process.env.DATA_DIR || './data', rootDir = proc
       const base = path.join(rootDir, 'deploy', safe(productId));
       writeAtomic(path.join(base, 'live.json'), { updated_at: new Date().toISOString(), ...liveState });
       appendJsonl(path.join(base, 'history.jsonl'), { event, ...liveState });
+    },
+
+    // Reset run-scoped state when a new run starts so policy/dedupe/pending state does not leak across runs.
+    resetRun(runId = null) {
+      s.run_id = runId ?? null;
+      s.products = {};
+      s.deliveries = {};
+      s.actions = {};
+      s.pending = {};
+      s.events = {};
+      s.relay_results = {};
+      s.policy = { active: '1.0.0', effectiveAt: null, history: [] };
+      save();
     },
 
     // Run a side effect at most once per key, ever (survives retries, duplicates and restarts).

@@ -4,9 +4,17 @@ import { normalizeTicket } from './world.mjs';
 
 const versionFor = (store, vnow) => { const p = store.s.policy; return p.effectiveAt && String(vnow) >= String(p.effectiveAt) ? p.active : '1.0.0'; };
 
-export function makeDesk({ store, world }) {
-  const ticketLocks = new Map();
-  const serial = (id, fn) => { const prev = ticketLocks.get(id) || Promise.resolve(); const next = prev.catch(() => {}).then(fn); ticketLocks.set(id, next); return next; };
+export function makeDesk({ store, world, ticketLocks = new Map() }) {
+  const serial = (id, fn) => {
+    if (!id) return fn();
+    const prev = ticketLocks.get(id) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const tail = next.then(() => {}, () => {}).then(() => {
+      if (ticketLocks.get(id) === tail) ticketLocks.delete(id);
+    });
+    ticketLocks.set(id, tail);
+    return next;
+  };
 
   async function findOrder(intent, ticket) {
     if (intent.orderRef) { const o = await world.getOrder(intent.orderRef); if (o) return o; }
@@ -94,10 +102,12 @@ export function makeDesk({ store, world }) {
       });
     },
     approvalDecided: async (payload, vnow) => {
-      const eventId = payload.event_id ?? payload.id;
+      store.s.events ||= {};
+      const data = payload?.data && typeof payload.data === 'object' ? payload.data : (payload ?? {});
+      const eventId = payload?.['webhook-id'] ?? payload?.webhook_id ?? payload?.event_id ?? payload?.id ?? data.event_id ?? data.id;
       if (eventId && store.s.events[eventId]) return store.s.events[eventId];
-      const approvalId = payload.approval_id ?? payload.approval?.id ?? payload.request_id;
-      const decision = String(payload.decision ?? payload.status ?? '').toLowerCase();
+      const approvalId = data.approval_id ?? data.approval?.id ?? data.request_id ?? data.id ?? payload?.approval_id ?? payload?.approval?.id ?? payload?.request_id;
+      const decision = String(data.decision ?? data.status ?? data.outcome ?? payload?.decision ?? payload?.status ?? '').toLowerCase();
       const p = store.s.pending[approvalId];
       let res;
       if (!p) res = { status: 'handled', summary: 'Approval decision for an unknown approval; nothing to do.', version: versionFor(store, vnow) };
