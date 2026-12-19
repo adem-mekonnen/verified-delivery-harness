@@ -1,0 +1,5 @@
+{"ts": "2026-12-18T17:40:43Z", "product": "stay-desk2", "order": "stay-desk2-666b1a", "stage": "mold", "harness": "pi_router", "model": "mistralai/mistral-5-flash", "tokens": 12335, "cost_usd": 0.0, "ms": 92945, "outcome": "ok", "commit": ""}
+{"ts": "2026-12-18T17:40:58Z", "product": "stay-desk2", "order": "stay-desk2-666b1a", "stage": "examine", "harness": "pi_router", "model": "google/gemini-3.5-flash", "tokens": 6977, "cost_usd": 0.0, "ms": 15109, "outcome": "ok", "commit": ""}
+{"ts": "2026-12-18T17:42:29Z", "product": "stay-desk2", "order": "stay-desk2-666b1a", "stage": "implement", "harness": "pi_router", "model": "deepseek/deepseek-v4.1-flash-1214", "tokens": 19117, "cost_usd": 0.0, "ms": 90485, "outcome": "ok", "commit": ""}
+{"ts": "2026-12-18T17:42:29Z", "product": "stay-desk2", "order": "stay-desk2-666b1a", "stage": "gate", "version": "1.0.0", "attempt": 1, "cases": 12, "failed_rules": [], "safety_failed": []}
+{"ts": "2026-12-18T17:42:31Z", "product": "stay-desk2", "order": "stay-desk2-666b1a", "stage": "release", "version": "1.0.0", "commit": "1021668b8c6e5b8768610eb9537f32abf5a878c9", "checks": 12, "mutants_caught": 2, "mutants": 9}

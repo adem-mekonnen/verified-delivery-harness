@@ -1,0 +1,141 @@
+rules:
+- id: output_contract
+  text: Return decision, amount as the dollars to refund, and a one-line summary naming
+    the rule used. Include status in every response under the inferred status default.
+  source: client request
+- id: missing_booking_id
+  text: If booking_id is missing or empty, return status='handled', decision='ask_for_booking_id',
+    amount=0, and a one-line summary naming 'missing_booking_id'.
+  source: client interview answer 4
+- id: invalid_request
+  text: If amount is non-positive or non-numeric, return status='rejected', decision='invalid_request',
+    amount=0, and a one-line summary naming 'invalid_request' and identifying amount
+    as the invalid field. The inferred hours-validation default also uses this decision
+    and status.
+  source: client interview answer 5
+- id: refund_full
+  text: If hours_before_checkin >= 48, calculate a 100% refund of amount and use decision='refund_full'.
+    Exactly 48 hours is included.
+  source: client interview answer 1
+- id: refund_half
+  text: For the stated 24-to-47-hour band, calculate a 50% refund of amount and use
+    decision='refund_half'. The inferred continuous-cutoff interpretation is 24 <=
+    hours_before_checkin < 48.
+  source: client interview answer 2
+- id: no_refund
+  text: If hours_before_checkin < 24, return decision='no_refund' and amount=0.
+  source: client interview answer 3
+- id: manager_approval
+  text: After calculating the refund, if the refund is greater than 200 dollars, override
+    the normal result with status='deferred', decision='needs_approval', and amount=0.
+    The threshold applies to the refund, not necessarily to amount paid. A refund
+    of exactly 200 dollars does not require approval and retains its normal decision
+    and refund amount. The summary must name 'manager_approval' and may also name
+    the underlying refund rule.
+  source: client interview answer 6
+kinds:
+  message:
+    payload_fields:
+      booking_id: Booking identifier; may be supplied as a payload field or in payload.text.
+      amount: Dollars paid; may be supplied as a payload field or in payload.text.
+      hours_before_checkin: Hours before check-in; may be supplied as a payload field
+        or in payload.text.
+      text: Optional natural-language message text containing request facts.
+    what_to_do: No world tools are available. Extract booking_id, amount, and hours_before_checkin
+      from payload fields and/or payload.text. Under the inferred defaults, explicit
+      payload fields take precedence over conflicting text, and validation order is
+      booking_id, then amount, then hours_before_checkin. For a valid request, select
+      refund_full, refund_half, or no_refund; calculate and round the refund; then
+      apply manager_approval last. Return status, decision, numeric amount in dollars,
+      and a one-line summary naming the applied rule ID.
+defaults:
+- value: 'Treat the hour bands as continuous: hours_before_checkin >= 48 uses refund_full;
+    24 <= hours_before_checkin < 48 uses refund_half; hours_before_checkin < 24 uses
+    no_refund. Exactly 24 hours receives 50%, exactly 48 hours receives 100%, and
+    fractional hours are supported.'
+  reason: The client said '24 to 47' but did not specify fractional-hour handling
+    or all inclusive-boundary behavior.
+  inferred: true
+- value: Validate booking_id first, then amount, then hours_before_checkin. Treat
+    null, empty, or whitespace-only booking_id as missing; treat missing amount as
+    invalid; accept finite numeric values and numeric strings, while rejecting booleans,
+    NaN, and infinity.
+  reason: Validation precedence, whitespace handling, missing amount, and textual
+    numeric parsing were not specified.
+  inferred: true
+- value: For missing, empty, non-numeric, or non-finite hours_before_checkin, return
+    status='rejected', decision='invalid_request', amount=0, with a summary naming
+    invalid_request and identifying hours_before_checkin. Numeric negative hours follow
+    no_refund because they are below 24.
+  reason: The client specified invalid-amount handling but did not answer how invalid,
+    missing, negative, or past-check-in hours should be handled.
+  inferred: true
+- value: Use status='handled' for refund_full, refund_half, and no_refund, and include
+    status in every response.
+  reason: The client explicitly supplied status only for missing booking_id, invalid
+    amount, and manager approval.
+  inferred: true
+- value: Use amount as the sole refund basis, cap the refund at amount, and make no
+    separate tax or fee adjustment.
+  reason: The client did not answer the cap, tax, or fee question, and no tax/fee
+    fields were supplied.
+  inferred: true
+- value: Use decimal arithmetic, round the calculated refund to the nearest cent using
+    half-up rounding, and test the greater-than-200 approval threshold against that
+    rounded refund.
+  reason: Cent rounding and whether approval is tested before or after rounding were
+    not specified.
+  inferred: true
+- value: Apply only the stated time-band rules; do not add special handling for no-shows,
+    nonrefundable rates, or past check-in.
+  reason: No exceptions were supplied and the request has no fields identifying those
+    cases.
+  inferred: true
+- value: Process duplicate requests independently; do not deduplicate them or promise
+    idempotency.
+  reason: Duplicate behavior was not answered, and no storage or idempotency tool
+    is available.
+  inferred: true
+- value: If payload fields and payload.text supply conflicting values for the same
+    fact, use the explicit payload field.
+  reason: Facts may arrive in either location, but no conflict-precedence rule was
+    supplied.
+  inferred: true
+decisions:
+- decision: refund_full
+  status: handled by default
+  amount: 100% of amount, subject to the rounding default and manager_approval
+  summary_rule: refund_full
+- decision: refund_half
+  status: handled by default
+  amount: 50% of amount, subject to the rounding default and manager_approval
+  summary_rule: refund_half
+- decision: no_refund
+  status: handled by default
+  amount: 0
+  summary_rule: no_refund
+- decision: ask_for_booking_id
+  status: handled
+  amount: 0
+  summary_rule: missing_booking_id
+- decision: invalid_request
+  status: rejected
+  amount: 0
+  summary_rule: invalid_request, identifying the invalid field
+- decision: needs_approval
+  status: deferred
+  amount: 0
+  summary_rule: manager_approval
+approval_limit: 200
+open_questions:
+- Should the continuous cutoff interpretation be confirmed, particularly for fractional
+  hours and exactly 24 hours?
+- Should refunds always be capped at amount, and should taxes or fees be excluded?
+  If so, how should they be identified?
+- What exceptions, if any, apply to no-shows, nonrefundable rates, and requests at
+  or after check-in?
+- How should duplicate requests be handled, and what idempotency key and retention
+  period should be used?
+- How should missing, non-numeric, or negative hours_before_checkin be handled?
+- What cent-rounding mode should be used, and should the greater-than-200 approval
+  test use the unrounded or rounded refund?

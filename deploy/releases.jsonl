@@ -1,0 +1,4 @@
+{"ts": "2026-12-18T12:33:25Z", "product": "stay-desk", "version": "1.0.0", "served_as": "1.0.0+local", "commit": "cdd07e00b9545c2ff3c2d6ef5808aa819b794883", "run": "local"}
+{"ts": "2026-12-18T13:53:39Z", "product": "stay-desk", "version": "1.1.0", "served_as": "1.1.0+local", "commit": "5b4b24ee0a21c1e0f189f40846b85c36abafb8cd", "run": "local"}
+{"ts": "2026-12-18T17:42:31Z", "product": "stay-desk2", "version": "1.0.0", "served_as": "1.0.0+local", "commit": "1021668b8c6e5b8768610eb9537f32abf5a878c9", "run": "local"}
+{"ts": "2026-12-19T11:32:44Z", "product": "larkspur-order-1", "version": "1.0.0", "served_as": "1.0.0+01a28e02-fb73-7655-bc17-b6704ffd72e0", "commit": "075547da4bb595a3f0a776b012e6d2675ef89917", "run": "01a28e02-fb73-7655-bc17-b6704ffd72e0", "gate_failed": true, "ungated": true, "failed_stage": "gate", "failed_rules": ["missing_item_refund", "packing_report_deadline", "spoiled_item_credit"], "error": ""}

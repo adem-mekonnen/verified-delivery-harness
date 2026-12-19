@@ -1,6 +1,9 @@
 node_modules/
 data/
 .env
-workspaces/
-verified-delivery-holdouts/
+.venv/
+__pycache__/
 *.log
+workspaces/*
+!workspaces/.gitkeep
+verified-delivery-holdouts/

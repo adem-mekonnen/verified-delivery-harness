@@ -1,0 +1,1 @@
+{"ts": "2026-12-18T15:12:32Z", "product": "warranty-desk", "order": "warranty-desk-8aac1f", "stage": "mold", "harness": "pi_router", "model": "none", "tokens": 0, "cost_usd": 0, "ms": 348193, "outcome": "failed: model call failed (MOLD): [Errno 11001] getaddrinfo failed", "commit": ""}

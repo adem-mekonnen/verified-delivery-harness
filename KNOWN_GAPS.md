@@ -1,0 +1,15 @@
+# Known gaps
+- The Python harness has not run against Sim Hours, a real model, or Telegram. Docker image not built.
+- Relay message shapes follow the earlier Node client. Sandbox details (model names, webhook address, git remote) are unverified.
+- Generated code is limited by a static check and a separate process, which is not a security sandbox.
+- Check quality depends on the examiner model. Weak or wrong checks can pass bad code or block good code.
+- The approval guard matches money tools by name and compares the `amount` argument only.
+- Issues are markdown files in each product repository, under a local git identity; no GitHub App.
+- Deliveries are not queued: an app error is returned to the caller for retry. Old app processes run until the harness stops.
+- Model-call budget is per process; live text reading is not in the ledger; costs are 0 until pricing.json is filled.
+- No automatic issues from production errors. Rollback is manual.
+- No build has yet passed the gate with a strong model; the Python path is verified only with a fake model in tests/.
+- Small local models (3B) cannot write matching checks and code; free hosted tiers rate-limit builds. Fallback models and pacing reduce this but do not remove it.
+- An order is lost if the process restarts mid-build (builds run in background threads, not a queue).
+- GATE_MIN_PASS below 1.0 lets a share of ordinary checks fail; waivers are written to the ledger as gate_waived. Checks with forbidden calls are never waived.
+- If live text reading (world.read) fails or is rate-limited, it returns {} and the app must hand the case to a person; accuracy is lower than with a strong model.

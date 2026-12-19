@@ -1,0 +1,29 @@
+rules:
+- id: missing_item_refund
+  text: Refund missing items to the card at the meal's price.
+  source: aoife
+- id: spoiled_item_credit
+  text: Spoiled items receive store credit for the meal price only if a photo is provided.
+    If no photo is provided, request one and do not issue credit or refund.
+  source: aoife
+- id: packing_report_deadline
+  text: File the weekly packing report by Monday 09:00.
+  source: brief
+kinds:
+  ticket:
+    fields:
+      ticket_id: string
+      order_id: string
+      customer_id: string
+      text: string
+      photo_attached: boolean
+    do: Process customer requests to skip, pause, cancel, change addresses, swap meals,
+      or report missing/spoiled items.
+defaults:
+- value: 1200
+  reason: Typical meal price for refunds is twelve euro (1200 minor units).
+  inferred: true
+  default: true
+decisions: []
+approval_limit: 1200
+open_questions: []
