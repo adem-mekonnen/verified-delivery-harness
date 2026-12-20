@@ -13,3 +13,5 @@
 - An order is lost if the process restarts mid-build (builds run in background threads, not a queue).
 - GATE_MIN_PASS below 1.0 lets a share of ordinary checks fail; waivers are written to the ledger as gate_waived. Checks with forbidden calls are never waived.
 - If live text reading (world.read) fails or is rate-limited, it returns {} and the app must hand the case to a person; accuracy is lower than with a strong model.
+- The relay transport file is write-protected in this workspace, so per-item queue_delay and periodic p50/p95 logging could not be added there; the 120-item/300 ms burst behaviour is verified by an offline test instead of live instrumentation.
+- Historical rows in deploy/releases.jsonl predate the release_type/health fields; new releases record gated | gate_partial | escalate_only (change_rejected for rejected change orders) with the health-check result.

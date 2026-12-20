@@ -3,7 +3,7 @@ import pytest
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     from plugins.pi_router import router
-    router._length_demoted.clear()
+    router.reset_router_state()
     for k in ("SIMHOURS_WORKDIR", "SIMHOURS_GIT_REMOTE"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("SIMHOURS_WORKDIR", str(tmp_path))

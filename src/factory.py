@@ -114,8 +114,14 @@ def _report_release(record: dict, client=None, sleep=time.sleep) -> bool:
     if client is None:
         client = McpClient(world["mcp_url"], world["factory_token"], max_retry_s=300.0)
     tool_name = "report_change_live" if change else "mark_build_complete"
-    args = ({"order_id": oid, "version": record["version"], "commit_sha": record["commit_sha"]}
-            if change else {"order_id": oid, "release": record["release"]})
+    if change:
+        args = {"order_id": oid, "version": record["version"], "commit_sha": record["commit_sha"]}
+        rel = record.get("release") or {}
+        for k in ("repo_url", "issues", "notes"):
+            if rel.get(k):
+                args[k] = rel[k]
+    else:
+        args = {"order_id": oid, "release": record["release"]}
     attempt = 0
     while True:
         if time.time() >= deadline:
@@ -169,31 +175,44 @@ def resume_pending(blocking: bool = False) -> list[str]:
                 threading.Thread(target=_report_release, args=(record,), daemon=True).start()
     return resumed
 
-def _record_release_doc(pid: str, version: str, sha: str, status: str, failed_stage: str, failed_ids, reason: str, error: str = ""):
-    """Append a gate_partial or ungated gate_failed release entry to RELEASES.md and CLAIMS.md under settings.work()."""
+def _record_release_doc(pid: str, version: str, sha: str, status: str, failed_stage: str, failed_ids, reason: str,
+                        error: str = "", repo_url: str = "", issues: list | None = None, note: str = ""):
+    """Append a release entry to RELEASES.md and CLAIMS.md under settings.work()."""
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     doc_root = settings.work()
     err_part = f"; error: {error[:200]}" if error else ""
-    if status == "gate_partial":
-        rel_line = (f"- {ts} `{pid}` `{version}` commit `{sha[:12]}` **gate_partial** "
-                    f"({reason}; failed case ids: {failed_ids}; no safety failures)\n")
-        claim_line = (f"| `{pid}` `{version}` released as **`gate_partial`** (no safety failures; failing case ids: {failed_ids}) "
+    gh_part = f"; repo: {repo_url}" if repo_url else (f"; {note}" if note else "")
+    iss_part = f"; issues: {issues}" if issues else ""
+    if status == "gated":
+        rel_line = (f"- {ts} `{pid}` `{version}` commit `{sha[:12]}` **gated** "
+                    f"(all holdouts passed{gh_part}{iss_part})\n")
+        claim_line = None
+    elif status == "gate_partial":
+        rel_line = (f"- {ts} `{pid}` `{version}` commit `{sha[:12]}` **ungated / gate_partial** "
+                    f"({reason}; failed case ids: {failed_ids}; all safety cases passed; >=80% holdout pass{gh_part}{iss_part})\n")
+        claim_line = (f"| `{pid}` `{version}` released **ungated** as **`gate_partial`** (all safety cases passed; failing case ids: {failed_ids}) "
+                      f"| ledger/{pid}/runs.jsonl, deploy/releases.jsonl |\n")
+    elif status == "change_rejected":
+        rel_line = (f"- {ts} `{pid}` `{version}` commit `{sha[:12]}` **change_rejected / kept previous live** "
+                    f"(stage: `{failed_stage}`; {reason}; failed case ids: {failed_ids}{err_part})\n")
+        claim_line = (f"| `{pid}` `{version}` change rejected (`{failed_stage}`{err_part}): kept previous live version serving "
                       f"| ledger/{pid}/runs.jsonl, deploy/releases.jsonl |\n")
     else:
-        rel_line = (f"- {ts} `{pid}` `{version}` commit `{sha[:12]}` **ungated / gate_failed** "
-                    f"(stage: `{failed_stage}`; {reason}; failed case ids: {failed_ids}{err_part}; safe escalate-only fallback, no money moved)\n")
-        claim_line = (f"| `{pid}` `{version}` released **ungated** (`gate_failed` in `{failed_stage}`{err_part}): "
+        rel_line = (f"- {ts} `{pid}` `{version}` commit `{sha[:12]}` **ungated / escalate_only** "
+                    f"(stage: `{failed_stage}`; {reason}; failed case ids: {failed_ids}{err_part}; safe escalate-only fallback, no money moved{gh_part}{iss_part})\n")
+        claim_line = (f"| `{pid}` `{version}` released **ungated** as **`escalate_only`** (`{failed_stage}`{err_part}): "
                       f"hands every request to a person and moves no money | ledger/{pid}/runs.jsonl, deploy/releases.jsonl |\n")
     rel_path = doc_root / "RELEASES.md"
     with open(rel_path, "a", encoding="utf-8") as f:
         if rel_path.stat().st_size == 0:
             f.write("# Releases\n\n")
         f.write(rel_line)
-    claim_path = doc_root / "CLAIMS.md"
-    with open(claim_path, "a", encoding="utf-8") as f:
-        if claim_path.stat().st_size == 0:
-            f.write("# Claims\n\n")
-        f.write(claim_line)
+    if claim_line is not None:
+        claim_path = doc_root / "CLAIMS.md"
+        with open(claim_path, "a", encoding="utf-8") as f:
+            if claim_path.stat().st_size == 0:
+                f.write("# Claims\n\n")
+            f.write(claim_line)
 
 def policy():
     return yaml.safe_load((settings.ROOT / "config" / "policy.yaml").read_text())
@@ -204,17 +223,27 @@ def set_status(oid, run, **patch):
     db.store().put(f"order:{run}:{oid}", s.get(k))
 
 def survey(client):
-    """What the world offers: the brief, tool schemas, and samples from argument-free reads."""
+    """What the world offers: the brief, exact tool schemas, and one-shot practice reads (reset afterwards)."""
     brief = client.call("view")
+    raw_tools = client.tools()
+    has_reset = any(t.get("name") == "practice_reset" for t in raw_tools)
     tools = [{"name": t["name"], "description": t.get("description", ""), "input": t.get("inputSchema", {})}
-             for t in client.tools() if t["name"] not in ("view", "ask_person", "mark_build_complete", "report_change_live")]
+             for t in raw_tools
+             if t["name"] not in ("view", "ask_person", "mark_build_complete", "report_change_live", "practice_reset")]
     samples = {}
+    did_read = False
     for t in tools:
-        if READ.search(t["name"]) and not t["input"].get("required"):
+        if READ.search(t["name"]) and not (t.get("input") or {}).get("required"):
             try:
                 samples[t["name"]] = str(client.call(t["name"], {}))[:2000]
+                did_read = True
             except Exception:
                 pass
+    if did_read and has_reset:
+        try:
+            client.call("practice_reset", {})
+        except Exception as e:
+            print(f"[survey] practice_reset skipped: {type(e).__name__}: {str(e)[:120]}", flush=True)
     return brief, tools, samples
 
 def build(o: dict):
@@ -236,7 +265,11 @@ def build(o: dict):
         version = f"1.{int(live['version'].split('.')[1]) + 1}.0"
     version_dir = f"{version}+{run}".replace(":", "_")
     repo = workspace.repo(pid)
-    issue = workspace.open_issue(repo, ("Change" if change else "Build") + f" {version}", o["request_text"], run)
+
+    # --- GitHub: ensure product repo and open a "build" issue (best-effort) ---
+    github_repo_url = git_ops.setup_product_repo(pid, f"Product {pid} built by verified-delivery-harness")
+    issue = git_ops.create_stage_issue(pid, "build", run,
+                                       f"Build {version} for order {oid} run {run}") or 0
 
     pending_rec = {
         "order_id": oid,
@@ -253,10 +286,14 @@ def build(o: dict):
         _persist_order(pending_rec)
 
     current_stage = "survey"
+    stages_seen: list[str] = []
+    health_url = None
     mold = None
+    log = []
     dev_cases: list[dict] = []
     holdout_cases: list[dict] = []
-    best = None  # (safety_failed_count, failed_count, attempt_idx, code_str, failed_rules, failed_ids)
+    # (safety_failed_count, failed_count, attempt_idx, code_str, failed_rules, failed_ids, pass_rate)
+    best = None
     failed = ["not built"]
     failed_ids = ["not built"]
     gate_status = "passed"  # passed | gate_partial | gate_failed
@@ -264,10 +301,34 @@ def build(o: dict):
     stage_error = ""
     failed_stage = "gate"
     report = {"caught": 0, "total": 0, "mutants": []}
+    partial_min_pass = float(os.getenv("GATE_PARTIAL_MIN_PASS", "0.80"))
+
+    # For change orders, start from the current live version's rules.py instead of from scratch.
+    live_code = ""
+    prev_holdouts: list[dict] = []
+    if change and live:
+        try:
+            live_rules_path = repo / "releases" / live["dir"] / "rules.py"
+            if live_rules_path.exists():
+                live_code = live_rules_path.read_text(encoding="utf-8")
+            elif (repo / "rules.py").exists():
+                live_code = (repo / "rules.py").read_text(encoding="utf-8")
+        except OSError:
+            live_code = ""
+        try:
+            prev_h_path = settings.holdouts() / pid / f"holdouts_{live['version']}.json"
+            if prev_h_path.exists():
+                loaded = json.loads(prev_h_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    prev_holdouts = loaded
+        except (OSError, ValueError):
+            prev_holdouts = []
 
     def stage(name, fn):
         nonlocal current_stage
         current_stage = name
+        if name not in stages_seen:
+            stages_seen.append(name)
         set_status(oid, run, stage=name)
         return recorder.stage(pid, oid, name, fn, sanitize=lambda msg: _sanitize_error(msg, world))
 
@@ -276,7 +337,11 @@ def build(o: dict):
         current_stage = "survey"
         brief, tools, samples = survey(client) if client else ({}, [], {})
         if client:
-            log = stage("discovery", lambda: interviewer.interview(pid, client, brief, o["request_text"], policy()["max_questions"]))
+            if change and live:
+                log = stage("discovery", lambda: interviewer.interview_change(
+                    pid, client, brief, o["request_text"], live.get("mold"), limit=8))
+            else:
+                log = stage("discovery", lambda: interviewer.interview(pid, client, brief, o["request_text"], policy()["max_questions"]))
         else:
             log = o.get("answers", [])
         context = {"request": o["request_text"], "brief": brief, "interview": log, "world_tools": tools,
@@ -295,28 +360,52 @@ def build(o: dict):
                 return examiner.make_cases(mold, tools, interview=log)
             except TypeError:
                 return examiner.make_cases(mold, tools)
-        all_cases = stage("examine", _examine)
-        dev_cases, holdout_cases = examiner.split_cases(all_cases)
+        new_cases = stage("examine", _examine)
+        dev_cases, new_holdouts = examiner.split_cases(new_cases)
+        # Change orders re-run the FULL previous holdout set plus new cases for the changed rule.
+        if change and prev_holdouts:
+            seen_h = {json.dumps(c.get("request"), sort_keys=True, default=str) for c in new_holdouts}
+            merged_h = list(new_holdouts)
+            for pc in prev_holdouts:
+                rk = json.dumps(pc.get("request"), sort_keys=True, default=str)
+                if rk not in seen_h:
+                    seen_h.add(rk)
+                    merged_h.append(pc)
+            holdout_cases = examiner.assign_ids(merged_h)
+        else:
+            holdout_cases = new_holdouts
         # Keep holdouts strictly outside the builder workspace/repo.
         secret_dir = settings.holdouts() / pid
         secret_dir.mkdir(parents=True, exist_ok=True)
         (secret_dir / f"holdouts_{version}.json").write_text(json.dumps(holdout_cases, indent=2), encoding="utf-8")
 
-        code, feedback, dev_feedback = "", "", ""
+        code, feedback, dev_feedback = live_code, "", ""
+        failed_summaries_for_builder = []
+        change_text = o["request_text"] if change else ""
         for attempt in range(policy()["build_attempts"]):
             elapsed = time.monotonic() - started
             if time.monotonic() >= deadline:
                 failed_stage = "implement"
                 gate_reason = f"time limit reached after {int(elapsed)}s (limit {int(time_limit)}s)"
-                gate_status = "gate_partial" if (best is not None and best[0] == 0) else "gate_failed"
+                if best is not None and best[0] == 0 and best[6] >= partial_min_pass:
+                    gate_status = "gate_partial"
+                else:
+                    gate_status = "gate_failed"
                 recorder.note(pid, order=oid, stage="build_deadline", version=version, elapsed_s=int(elapsed), limit_s=int(time_limit))
                 break
+            # Each retry starts from the previous best code, not from scratch.
+            prev_for_attempt = best[3] if best is not None else code
             try:
                 def _implement():
                     try:
-                        return coder.write_code(mold, tools, code, feedback, dev_cases=dev_cases, dev_feedback=dev_feedback)
+                        return coder.write_code(
+                            mold, tools, prev_for_attempt, feedback,
+                            dev_cases=dev_cases, dev_feedback=dev_feedback,
+                            interview=log, change_text=change_text,
+                            failed_summaries=failed_summaries_for_builder,
+                        )
                     except TypeError:
-                        return coder.write_code(mold, tools, code, feedback)
+                        return coder.write_code(mold, tools, prev_for_attempt, feedback)
                 code = stage("implement", _implement)
             except Exception as e:
                 feedback = f"builder error: {type(e).__name__}: {_sanitize_error(e, world)[:200]}"
@@ -325,24 +414,26 @@ def build(o: dict):
                               failed_rules=["builder_error"], failed_ids=["builder_error"], safety_failed=[])
                 continue
             try:
-                coder.check_source(code)
+                coder.check_source(code, tools)
             except (ValueError, SyntaxError) as e:
-                feedback = f"static check: {e}"
+                feedback = f"static check failed (fix before re-running cases): {e}"
+                recorder.note(pid, order=oid, stage="static_check_failed", version=version, attempt=attempt + 1, error=str(e)[:240])
                 continue
             (repo / "rules.py").write_text(code, encoding="utf-8")
             current_stage = "gate"
             # Gate evaluates HOLDOUT ONLY.
-            d = verifier.detail(repo / "rules.py", holdout_cases)
+            d = verifier.detail(repo / "rules.py", holdout_cases, mold=mold)
             failed = d["failed"]
             failed_ids = d.get("failed_ids") or list(failed)
             safety_failed = d["safety_failed"]
-            cand = (len(safety_failed), len(failed_ids), attempt, code, list(failed), list(failed_ids))
+            pass_rate = d.get("pass_rate", (len(holdout_cases) - len(failed_ids)) / max(1, len(holdout_cases)))
+            cand = (len(safety_failed), len(failed_ids), attempt, code, list(failed), list(failed_ids), pass_rate)
             if best is None or cand[:3] < best[:3]:
                 best = cand
             share = 1 - len(failed) / max(1, len({str(c.get('rule', '?')) for c in holdout_cases}))
             recorder.note(pid, order=oid, stage="gate", version=version, attempt=attempt + 1, cases=len(holdout_cases),
                           failed_rules=failed, failed_ids=failed_ids, safety_failed=safety_failed,
-                          elapsed_s=int(time.monotonic() - started))
+                          pass_rate=round(pass_rate, 3), elapsed_s=int(time.monotonic() - started))
             if not failed_ids:
                 gate_status = "passed"
                 break
@@ -350,19 +441,25 @@ def build(o: dict):
                 gate_status = "passed"
                 recorder.note(pid, order=oid, stage="gate_waived", version=version, rules=failed, share_passed=round(share, 2))
                 break
-            # Builder may see DEV expectations & DEV results; from HOLDOUT it sees ONLY failed case ids & runtime errors.
+            # Builder may see DEV expectations & DEV results; from HOLDOUT it sees ONLY id, tools called, amounts & runtime errors.
             if dev_cases:
                 dev_feedback = json.dumps(verifier.dev_results(repo / "rules.py", dev_cases), default=str)[:8000]
-            feedback = (f"holdout checks failed for case ids {failed_ids}."
+            holdout_summary = d.get("failed_summaries") or [{"id": fid, "tools_called": [], "amounts": []} for fid in failed_ids]
+            feedback = (f"holdout checks failed ({int(round(pass_rate * 100))}% passed). "
                         + (f" Your code raised: {d['errors']}." if d["errors"] else "")
-                        + " Re-read those rules in the mold.")
+                        + " Make minimal targeted fixes to the previous best code.")
+            failed_summaries_for_builder = holdout_summary
         else:
             failed_stage = "gate"
             gate_reason = f"exhausted {policy()['build_attempts']} attempts"
-            if best is not None and best[0] == 0:
+            if best is not None and best[0] == 0 and best[6] >= partial_min_pass:
                 gate_status = "gate_partial"
             else:
                 gate_status = "gate_failed"
+                if best is not None and best[0] == 0:
+                    gate_reason += f" (holdout pass rate {best[6]:.0%} < {partial_min_pass:.0%})"
+                elif best is not None and best[0] > 0:
+                    gate_reason += f" ({best[0]} safety case(s) failed)"
 
         if gate_status == "passed":
             current_stage = "deploy"
@@ -370,8 +467,16 @@ def build(o: dict):
             (secret_dir / f"mutations_{version}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             set_status(oid, run, state="deploying", stage="release")
             sha = git_ops.commit(repo, f"Release {version} (#{issue}) run {run}")
+            # Push mold + code + README to GitHub (best-effort, no-op if token absent)
+            readme = f"# {pid}\n\nVersion {version} — built by verified-delivery-harness run {run}\n"
+            mold_text = (repo / "mold.yaml").read_text(encoding="utf-8") if (repo / "mold.yaml").exists() else ""
+            git_ops.push_product_files(pid, {
+                "README.md": readme,
+                "mold.yaml": mold_text,
+                "rules.py": code,
+            }, f"Release {version} (#{issue}) run {run}")
             workspace.release_dir(pid, version_dir)
-            supervisor.ensure(pid, version_dir)  # new version healthy BEFORE the switch
+            health_url = supervisor.ensure(pid, version_dir)  # new version healthy BEFORE the switch
     except Exception as e:
         traceback.print_exc()
         gate_status = "gate_failed"
@@ -381,6 +486,34 @@ def build(o: dict):
         recorder.note(pid, order=oid, stage="build_error", version=version, failed_stage=failed_stage,
                       error=stage_error, elapsed_s=int(time.monotonic() - started))
 
+    # Change order that fails gate/safety/build: KEEP THE CURRENT LIVE VERSION SERVING!
+    if change and gate_status == "gate_failed":
+        if best is not None:
+            (repo / f"rules_failed_change_{version}.py").write_text(best[3], encoding="utf-8")
+            failed = best[4]
+            failed_ids = best[5]
+        # Restore repo/rules.py to the live version so workspace matches what is serving.
+        if live_code:
+            (repo / "rules.py").write_text(live_code, encoding="utf-8")
+        err_note = f"; error={stage_error[:180]}" if stage_error else ""
+        note = (f"change_rejected: stage={failed_stage}; {gate_reason}; failed case ids={failed_ids}{err_note}; "
+                f"kept live version {live['version']} serving")
+        sha = git_ops.git(repo, "rev-parse", "HEAD") if (repo / ".git").exists() else "unchanged"
+        print(f"[release] {pid} {version}: {note}", flush=True)
+        recorder.note(pid, order=oid, stage="change_rejected", version=version, kept_version=live["version"],
+                      failed_stage=failed_stage, failed_rules=failed, failed_ids=failed_ids,
+                      reason=gate_reason, error=stage_error, elapsed_s=int(time.monotonic() - started))
+        _record_release_doc(pid, version, sha or "unchanged", "change_rejected", failed_stage, failed_ids, gate_reason, stage_error)
+        db.append("deploy", "releases.jsonl", {"product": pid, "version": version, "served_as": live["dir"],
+                                               "kept_version": live["version"], "commit": sha or "unchanged",
+                                               "run": run, "gate_status": "gate_failed", "release_type": "change_rejected",
+                                               "change_rejected": True, "failed_stage": failed_stage,
+                                               "failed_rules": failed, "failed_ids": failed_ids, "error": stage_error})
+        _delete_order_file(oid, run)
+        set_status(oid, run, state="failed", stage="live", release=live["version"], gate_failed=True,
+                   gate_status="gate_failed", note=note)
+        return
+
     if gate_status == "gate_partial" and best is not None:
         failed = best[4]
         failed_ids = best[5]
@@ -389,11 +522,12 @@ def build(o: dict):
         secret_dir = settings.holdouts() / pid
         secret_dir.mkdir(parents=True, exist_ok=True)
         (secret_dir / f"mutations_{version}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-        release_notes = f"gate_partial: {gate_reason}; failed case ids={failed_ids}; no safety failures"
+        release_notes = (f"ungated gate_partial ({best[6]:.0%} holdout pass, all safety cases passed): "
+                         f"{gate_reason}; failed case ids={failed_ids}")
         set_status(oid, run, state="deploying", stage="release")
-        sha = git_ops.commit(repo, f"Partial release {version} (#{issue}) run {run}")
+        sha = git_ops.commit(repo, f"Partial ungated release {version} (#{issue}) run {run}")
         workspace.release_dir(pid, version_dir)
-        supervisor.ensure(pid, version_dir)
+        health_url = supervisor.ensure(pid, version_dir)
     elif gate_status == "gate_failed":
         if best is not None:
             (repo / "rules_best_attempt.py").write_text(best[3], encoding="utf-8")
@@ -414,26 +548,52 @@ def build(o: dict):
         secret_dir.mkdir(parents=True, exist_ok=True)
         (secret_dir / f"mutations_{version}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         err_note = f"; error={stage_error[:180]}" if stage_error else ""
-        release_notes = (f"gate_failed (ungated): stage={failed_stage}; {gate_reason}; "
-                         f"failed case ids={failed_ids}{err_note}; safe escalate-only fallback (no money moved)")
+        release_notes = (f"ungated escalate_only (gate_failed fallback, no money moved): stage={failed_stage}; {gate_reason}; "
+                         f"failed case ids={failed_ids}{err_note}")
         set_status(oid, run, state="deploying", stage="release")
-        sha = git_ops.commit(repo, f"Ungated release {version} (#{issue}) run {run}")
+        sha = git_ops.commit(repo, f"Escalate-only release {version} (fallback, no money moved) (#{issue}) run {run}")
         workspace.release_dir(pid, version_dir)
-        supervisor.ensure(pid, version_dir)
+        health_url = supervisor.ensure(pid, version_dir)
     else:
         release_notes = "built by verified-delivery-harness"
 
     gate_failed = gate_status == "gate_failed"
+    release_type = {"passed": "gated", "gate_partial": "gate_partial", "gate_failed": "escalate_only"}[gate_status]
     keep = world and {k: world.get(k) for k in ("mcp_url", "app_token", "webhook_secret")}
-    s.put(f"live:{pid}", {"version": version, "dir": version_dir, "run_id": run, "world": keep, "mold": mold,
-                          "limit": mold.get("approval_limit"), "gate_failed": gate_failed, "gate_status": gate_status})
+    new_live = {
+        "version": version,
+        "dir": version_dir,
+        "run_id": run,
+        "world": keep,
+        "mold": mold,
+        "limit": mold.get("approval_limit"),
+        "gate_failed": gate_failed,
+        "gate_status": gate_status,
+        "release_type": release_type,
+    }
+    if change and live:
+        eff = o.get("effective_from") or o.get("virtual_now") or (mold.get("effective_from") if isinstance(mold, dict) else None)
+        if not eff and isinstance(mold, dict):
+            for r in mold.get("rules") or []:
+                if isinstance(r, dict) and r.get("effective_from"):
+                    eff = r["effective_from"]
+                    break
+        if eff:
+            new_live["effective_from"] = eff
+            new_live["prev"] = {
+                k: live.get(k) for k in ("version", "dir", "world", "limit", "effective_from", "prev") if k in live
+            }
+    # Atomic switch AFTER the new version passed /health (supervisor.ensure above).
+    s.put(f"live:{pid}", new_live)
     s.put("latest_product", pid)
     if gate_status == "gate_partial":
+        print(f"[release] {pid} {version}: gate_partial (reason={gate_reason}; failed_ids={failed_ids}; no safety failures)", flush=True)
         recorder.note(pid, order=oid, stage="release_partial", version=version, commit=sha, checks=len(holdout_cases),
                       gate_status="gate_partial", failed_rules=failed, failed_ids=failed_ids,
                       reason=gate_reason, elapsed_s=int(time.monotonic() - started))
         _record_release_doc(pid, version, sha, "gate_partial", failed_stage, failed_ids, gate_reason)
     elif gate_status == "gate_failed":
+        print(f"[release] {pid} {version}: gate_failed (stage={failed_stage}; reason={gate_reason}; failed_ids={failed_ids}; error={stage_error[:160]})", flush=True)
         recorder.note(pid, order=oid, stage="release_ungated", version=version, commit=sha, checks=len(holdout_cases),
                       gate_failed=True, gate_status="gate_failed", failed_stage=failed_stage,
                       failed_rules=failed, failed_ids=failed_ids, reason=gate_reason, error=stage_error,
@@ -441,11 +601,17 @@ def build(o: dict):
         _record_release_doc(pid, version, sha, "gate_failed", failed_stage, failed_ids, gate_reason, stage_error)
     else:
         recorder.note(pid, order=oid, stage="release", version=version, commit=sha, checks=len(holdout_cases),
-                      mutants_caught=report["caught"], mutants=report["total"], elapsed_s=int(time.monotonic() - started))
+                      mutants_caught=report["caught"], mutants=report["total"],
+                      github_repo=github_repo_url or "", issue=issue,
+                      elapsed_s=int(time.monotonic() - started))
     db.append("deploy", "releases.jsonl", {"product": pid, "version": version, "served_as": version_dir, "commit": sha,
-                                           "run": run, "gate_status": gate_status,
+                                           "run": run, "gate_status": gate_status, "release_type": release_type,
                                            "gate_failed": gate_failed, "gate_partial": gate_status == "gate_partial",
                                            "ungated": gate_failed,
+                                           "health": "ok" if health_url else "not_started",
+                                           "health_url": health_url or "",
+                                           "github_repo": github_repo_url or "",
+                                           "issue": issue,
                                            "failed_stage": failed_stage if gate_failed else "",
                                            "failed_rules": failed if gate_status != "passed" else [],
                                            "failed_ids": failed_ids if gate_status != "passed" else [],
@@ -454,8 +620,10 @@ def build(o: dict):
     release = {"version": version, "product_id": pid, "commit_sha": sha, "notes": release_notes}
     if os.getenv("PUBLIC_URL") and os.getenv("TRANSPORT") == "https":
         release["webhook_url"] = f"{os.environ['PUBLIC_URL'].rstrip('/')}/webhook/{pid}"
-    if os.getenv("REPO_URL"):
-        release["repo_url"] = os.environ["REPO_URL"]
+    # Prefer the GitHub repo URL; fall back to REPO_URL env var
+    repo_url = github_repo_url or os.getenv("REPO_URL", "")
+    if repo_url:
+        release["repo_url"] = repo_url
     pending_rec.update({
         "status": "built_unreported",
         "version": version,
@@ -485,6 +653,10 @@ def submit_order(o: dict, done=None) -> dict:
     oid, run = o["order_id"], o.get("run_id", "local")
     pid = workspace.safe(o.get("product_id") or oid)
     world = o.get("world")
+    try:  # gateway config only; nothing from it is ever printed
+        router.apply_gateway(o.get("model_gateway"))
+    except Exception as e:
+        print(f"[submit_order] model gateway ignored: {type(e).__name__}", flush=True)
     if world and not str(world.get("mcp_url", "")).startswith(("http://", "https://")):
         db.store().put(f"placeholder:{pid}", True)
         set_status(oid, run, state="live", stage="live", note="Contract check placeholder: no world.")

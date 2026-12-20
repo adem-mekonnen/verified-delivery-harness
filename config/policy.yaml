@@ -1,4 +1,4 @@
 # Stage routing. A STAGE_MODEL env var (e.g. BUILDER_MODEL) wins, else LLM_MODEL.
 stages: {discovery: MOLD, implement: BUILDER, examine: EXAMINER, read: READER}
-build_attempts: 4
+build_attempts: 5
 max_questions: 50

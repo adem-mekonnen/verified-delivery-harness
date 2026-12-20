@@ -257,27 +257,30 @@ def test_builder_starts_at_16384_tokens_and_demoted_models_go_last(monkeypatch):
 
 def test_gate_exhaustion_without_safety_failures_releases_best_as_partial(monkeypatch, tmp_path):
     seen = []
-    case = {
-        "rule": "R1",
-        "request": {"kind": "message", "request_id": "partial-1", "payload": {"text": "hello"}},
-        "world": {},
-        "expect": {"status": "handled"},
-    }
+    # 1 DEV case + 5 HOLDOUT cases -> builder passes 4/5 holdouts (80%), no safety fail -> gate_partial
+    cases = [
+        {"rule": "R1", "request": {"kind": "message", "request_id": "dev-1", "payload": {"text": "ok"}}, "world": {}, "expect": {"status": "handled"}},
+        {"rule": "R1", "request": {"kind": "message", "request_id": "ok-1", "payload": {"text": "ok"}}, "world": {}, "expect": {"status": "handled"}},
+        {"rule": "R1", "request": {"kind": "message", "request_id": "ok-2", "payload": {"text": "ok"}}, "world": {}, "expect": {"status": "handled"}},
+        {"rule": "R1", "request": {"kind": "message", "request_id": "ok-3", "payload": {"text": "ok"}}, "world": {}, "expect": {"status": "handled"}},
+        {"rule": "R1", "request": {"kind": "message", "request_id": "ok-4", "payload": {"text": "ok"}}, "world": {}, "expect": {"status": "handled"}},
+        {"rule": "R1", "request": {"kind": "message", "request_id": "fail-1", "payload": {"text": "fail"}}, "world": {}, "expect": {"status": "deferred"}},
+    ]
 
     def fake_ask(role, system, user, timeout=0, attempts=None):
         return {"rules": [{"id": "R1", "text": "Handle messages."}], "approval_limit": None}, {
             "model": "fake", "tokens": 1, "cost_usd": 0
         }
 
-    def bad_code(role, system, user, timeout=0):
+    def best_code(role, system, user, timeout=0):
         seen.append(user)
-        return 'def handle(r, w):\n    return {"status": "deferred"}\n', {
+        return 'def handle(r, w):\n    return {"status": "handled"}\n', {
             "model": "fake", "tokens": 1, "cost_usd": 0
         }
 
     monkeypatch.setattr(router, "ask", fake_ask)
-    monkeypatch.setattr(router, "ask_code", bad_code)
-    monkeypatch.setattr(examiner, "make_cases", lambda *args, **kwargs: ([case], {"model": "fake", "tokens": 0, "cost_usd": 0}))
+    monkeypatch.setattr(router, "ask_code", best_code)
+    monkeypatch.setattr(examiner, "make_cases", lambda *args, **kwargs: (cases, {"model": "fake", "tokens": 0, "cost_usd": 0}))
     monkeypatch.setattr(factory, "policy", lambda: {"stages": {}, "build_attempts": 1, "max_questions": 0})
 
     factory.build({
@@ -290,7 +293,7 @@ def test_gate_exhaustion_without_safety_failures_releases_best_as_partial(monkey
 
     status = factory.order_status("partial-order")
     assert factory.db.store().get("order:partial-order")["gate_status"] == "gate_partial"
-    assert "gate_partial" in status["note"] and "R1#1" in status["note"]
-    assert "gate_partial" in (tmp_path / "RELEASES.md").read_text(encoding="utf-8")
-    assert "R1#1" in (tmp_path / "CLAIMS.md").read_text(encoding="utf-8")
+    assert "ungated gate_partial" in status["note"] and "R1#6" in status["note"]
+    assert "ungated / gate_partial" in (tmp_path / "RELEASES.md").read_text(encoding="utf-8")
+    assert "R1#6" in (tmp_path / "CLAIMS.md").read_text(encoding="utf-8")
     assert seen

@@ -8,9 +8,13 @@ Each case: {"rule": id, "request": {"kind", "request_id", "virtual_now", "payloa
 "world": {tool_name: result it returns, "read": dict that free-text reading returns, "memory": {key: value}},
 "expect": {"status": "handled|deferred|rejected", "calls": [{"tool", "args": {only args that must match exactly}}],
 "forbid": [tool names that must not be called]}}.
+Keep ALL money amounts in the EXACT SAME UNIT specified by the world tool schema (e.g. minor units/pence/cents if
+the schema says integer minor units; never mix major and minor units).
 Example case: {"rule": "R2", "request": {"kind": "message", "request_id": "a1", "virtual_now": "2026-12-01", "payload": {"text": ""}},
 "world": {}, "expect": {"status": "rejected", "forbid": []}}. Use short, simple cases. Whenever payload.text needs reading, fill "read"; also give a result for each read-only tool the app needs (ticket, order, subscription).
-Expect only what the mold makes certain. Do not require reply wording or idempotency keys."""
+Expect only what the mold and the case's own world data make certain. Do NOT require idempotency_key (world.call injects it automatically) or exact reply wording.
+When the mold marks rules with an effective_from virtual time, write cases both just before and at/after that time, expecting the previous
+rule before it and the new rule from it onward, with each case's request.virtual_now set accordingly."""
 
 def normalise(data) -> list:
     """Accept the shapes models actually return: other key names, a bare list, input/expected aliases."""
@@ -137,11 +141,14 @@ def fill_gaps(cases, tools, mold):
         print(f"[examiner] gap fill skipped: {type(e).__name__}: {str(e)[:150]}; {missing_text} cases still have no message text", file=sys.stderr, flush=True)
         return cases, {"tokens": 0, "cost_usd": 0.0}
 
-REVIEW = """You are an independent QA reviewer checking examiner test cases against the mold, interview answers, and
-each case's OWN world data. Reject or fix any case whose expected amounts, statuses, or tool calls are NOT derivable
-from that case's own world data (for example, expecting approval for 2400 when the meal price in world is 1200).
+REVIEW = """You are an independent QA reviewer checking examiner test cases against the mold, interview answers, tool schemas,
+and each case's OWN world data. Drop or fix any case whose expected amounts, approvals, statuses, or tool calls are NOT
+derivable from the interview answers plus that case's own world data (for example, expecting approval for 2400 when the
+meal price in world is 1200, or expecting a report summary with no source data in world).
+Verify money amounts match the unit described in the world tool schemas (e.g. minor units/pence/cents vs major units).
+Do NOT drop or flag a case solely for omitting idempotency_key (world.call adds it automatically) or phrasing of reply text.
 Return {"drop": [{"id": str, "reason": str}], "fix": [{"id": str, "reason": str, "case": {...}}]}.
-If a case is valid and derivable from its world data, omit it from drop and fix."""
+If a case is valid and derivable from its world data and interview answers, omit it from drop and fix."""
 
 def assign_ids(cases: list[dict]) -> list[dict]:
     """Assign each case a unique id of the form rule#n."""

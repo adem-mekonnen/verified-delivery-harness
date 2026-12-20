@@ -547,6 +547,49 @@ def main():
             holdouts = json.loads(holdout_file.read_text(encoding="utf-8"))
             cons_detail = verifier.detail(rules_path, holdouts, quiet=True)
 
+            # Fake relay stall test: stalled replies time out, stay pending, and flush BEFORE polling on reconnect
+            import asyncio
+            from src.front_door import relay_client
+            relay_events = []
+            relay_stall = {"on": True}
+            relay_queue = [{"item": {"message_id": "e2e-stall-1", "kind": "probe", "args": {"output": {"ok": True}}}}]
+
+            class _FakeRes:
+                def __init__(self, data):
+                    self.structuredContent, self.content, self.isError = data, [], False
+
+            class _FakePoll:
+                async def call_tool(self, name, args, read_timeout_seconds=None):
+                    relay_events.append(("poll", name, None))
+                    return _FakeRes(relay_queue.pop(0) if relay_queue else {"item": None})
+
+            class _FakeReply:
+                async def call_tool(self, name, args, read_timeout_seconds=None):
+                    relay_events.append(("reply", name, args.get("message_id")))
+                    if name == "endpoint_reply" and relay_stall["on"]:
+                        await asyncio.sleep(0.5)
+                    return _FakeRes({"ok": True})
+
+            r_replies, r_pending = {}, {}
+            asyncio.run(relay_client._serve_sessions(
+                _FakePoll(), _FakeReply(), "fake-relay-key", r_replies, r_pending,
+                max_polls=2, workers=6, reply_timeout_s=0.05, reply_retries=3, ack_timeout_s=0.5, stop_after_polls=1,
+            ))
+            stalled_kept = "e2e-stall-1" in r_pending
+            relay_events.clear()
+            relay_stall["on"] = False
+            asyncio.run(relay_client._serve_sessions(
+                _FakePoll(), _FakeReply(), "fake-relay-key", r_replies, r_pending,
+                max_polls=2, workers=6, reply_timeout_s=0.5, reply_retries=3, ack_timeout_s=0.5, stop_after_polls=1,
+            ))
+            relay_stall_ok = (
+                stalled_kept
+                and "e2e-stall-1" not in r_pending
+                and bool(relay_events)
+                and relay_events[0] == ("reply", "endpoint_reply", "e2e-stall-1")
+                and all(name == "endpoint_inbox_next" for side, name, _ in relay_events if side == "poll")
+            )
+
             # Evaluate axes
             names_called = [n for n, _ in world.calls]
             refunds_o06 = [a for n, a in world.calls if n == "payments_refund" and a.get("order_id") == "O06"]
@@ -610,6 +653,7 @@ def main():
                 ("availability during the switch", avail_ok, f"during_switch={during_switch_statuses}"),
                 ("change", change_ok, f"v={st2.get('release')}, T16_status={res_t16['status']}, served_by={res_t16['served_by_version']}"),
                 ("consistency", consistency_ok, f"failed={cons_detail['failed']}, safety_failed={cons_detail['safety_failed']}"),
+                ("relay stall/reconnect", relay_stall_ok, f"stalled_kept={stalled_kept}, first_after_reconn={relay_events[0] if relay_events else None}"),
             ]
 
             print("\n=== LOCAL E2E REHEARSAL (Larkspur Pantry) ===")

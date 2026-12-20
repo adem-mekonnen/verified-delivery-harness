@@ -5,9 +5,14 @@ from src.discovery.mold_schema import normalise
 SYSTEM = """Write a COMPACT JSON mold (specification) for a request-handling app from the request, brief, deduplicated
 interview answers and tools. Keep strings terse and omit boilerplate or markdown. Keys:
 rules ([{id, text, source}]), kinds ({kind: {fields, do}}), decisions ([]), approval_limit (number in tool unit or null),
-defaults ([{value, reason, inferred: true}]), open_questions ([]).
+defaults ([{value, reason, inferred: true, default: true}]), open_questions ([]).
+Include EVERY confirmed rule in rules with source set to the persona who said it.
+Mark EVERY gap you filled yourself inside defaults with inferred: true and default: true.
 Preserve EVERY exact number, date, cutoff, time zone, name, channel, currency unit, and exception from the answers.
-If current_mold is given, apply only the change and state the virtual time each new rule takes effect."""
+If current_mold is given, apply only the change and state the virtual time each new rule takes effect: use the exact virtual time
+from the change text (or the change order's virtual_now when the text gives none). Never invent relative phrasings such as
+"two changes from now" or "next season"; every new rule carries an explicit effective_from virtual time, and rules without one
+apply from the change order's virtual_now."""
 
 _FILLER_RE = re.compile(r"what would you like to know\??\s*$", re.I)
 
