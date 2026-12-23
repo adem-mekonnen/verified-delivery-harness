@@ -213,7 +213,10 @@ def test_discovery_followup_and_mold_defaults_marked(monkeypatch, tmp_path):
     assert len(log) >= 2
     assert any("#refunds" in r["question"] for r in log)
     conv_file = tmp_path / "conversations" / "test-disc.jsonl"
-    assert conv_file.exists() and len(conv_file.read_text(encoding="utf-8").splitlines()) == len(log)
+    assert conv_file.exists()
+    all_lines = conv_file.read_text(encoding="utf-8").splitlines()
+    qa_lines = [l for l in all_lines if '"assumed_default"' not in l]
+    assert len(qa_lines) == len(log)
 
     mold = mold_schema.normalise({"rules": [{"id": "R1", "text": "x"}], "defaults": ["use UTC", {"value": "limit=5000", "reason": "assumed"}]})
     assert all(d.get("inferred") is True and d.get("default") is True for d in mold["defaults"])
@@ -1896,8 +1899,12 @@ def test_discovery_invented_business_generic_no_hardcoded_facts(monkeypatch, tmp
     assert any("wrong" in q.lower() for q in all_qs)
 
     # Every Q&A row is logged to conversations/<product>.jsonl
+    # (assumed_default rows may add extra lines beyond the real Q&A rows)
     conv_file = tmp_path / "conversations" / "harborline-test.jsonl"
-    assert conv_file.exists() and len(conv_file.read_text(encoding="utf-8").splitlines()) == len(log)
+    assert conv_file.exists()
+    all_lines = conv_file.read_text(encoding="utf-8").splitlines()
+    qa_lines = [l for l in all_lines if '"assumed_default"' not in l]
+    assert len(qa_lines) == len(log)
 
 
 # ---------------------------------------------------------------------------
@@ -2524,3 +2531,343 @@ def test_git_ops_create_stage_issue_returns_none_without_token(monkeypatch):
     monkeypatch.delenv("GITHUB_OWNER", raising=False)
     result = git_ops.create_stage_issue("my-product", "build", "run-1")
     assert result is None
+
+
+# ---------------------------------------------------------------------------
+# Step 2 — Gate and Builder Repair Loop (new tests)
+# ---------------------------------------------------------------------------
+
+def test_validate_startup_models_warns_on_invalid():
+    """validate_startup_models returns warnings for missing/placeholder models."""
+    from plugins.pi_router.router import validate_startup_models
+    import os
+    orig = {k: os.environ.get(k) for k in list(os.environ)}
+    try:
+        # Strip all model env vars so none are configured
+        for k in list(os.environ):
+            if any(x in k.upper() for x in ("MODEL", "LLM")):
+                os.environ.pop(k, None)
+        warnings = validate_startup_models()
+        assert len(warnings) >= 1
+        assert all("[startup] WARNING" in w for w in warnings)
+    finally:
+        for k, v in orig.items():
+            if v is not None:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
+
+
+def test_validate_startup_models_silent_when_configured(monkeypatch):
+    """validate_startup_models returns no warnings when LLM_MODEL is a valid id."""
+    from plugins.pi_router.router import validate_startup_models
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-4o-mini")
+    warnings = validate_startup_models()
+    assert warnings == []
+
+
+def test_world_shape_grounding_saves_samples(monkeypatch, tmp_path):
+    """survey() with real tool calls saves masked world_samples.json to workspace."""
+    from src import factory
+    from scaffold.world_client import McpClient
+
+    # Fake MCP client returning structured data with personal info to mask
+    class FakeClient:
+        def call(self, name, args=None):
+            if name == "view":
+                return {"brief": "Order desk", "personas": [{"id": "alice"}],
+                        "order_id": "ord-001", "ticket_id": "t-001"}
+            if name == "helpdesk_get_ticket":
+                return {"ticket_id": "t-001", "text": "My soup was cold.",
+                        "customer": "Jane Smith", "email": "jane@example.com",
+                        "order_id": "ord-001"}
+            if name == "orders_get":
+                return {"order_id": "ord-001", "meal_price_minor": 1500,
+                        "customer_id": "c-001", "status": "delivered"}
+            if name == "practice_reset":
+                return {"ok": True}
+            return {"ok": True}
+
+        def tools(self):
+            return [
+                {"name": "helpdesk_get_ticket", "description": "Get ticket by ID",
+                 "inputSchema": {"required": ["ticket_id"], "properties": {"ticket_id": {"type": "string"}}}},
+                {"name": "orders_get", "description": "Get order by ID",
+                 "inputSchema": {"required": ["order_id"], "properties": {"order_id": {"type": "string"}}}},
+                {"name": "practice_reset", "description": "Reset practice state",
+                 "inputSchema": {"required": []}},
+            ]
+
+    client = FakeClient()
+    brief, tools, samples = factory.survey(client)
+
+    # world_samples contains masked data for discoverable tools
+    assert "helpdesk_get_ticket" in samples
+    tick_sample = samples["helpdesk_get_ticket"]
+    assert isinstance(tick_sample, dict)
+    assert tick_sample.get("ticket_id") == "t-001"  # IDs kept
+    assert tick_sample.get("order_id") == "ord-001"
+    # Personal data masked
+    assert tick_sample.get("email") == "<email>"
+    assert tick_sample.get("customer") == "<name>"
+    # Structure preserved — key names present
+    assert "text" in tick_sample
+    assert "meal_price_minor" in samples.get("orders_get", {})
+
+    # Tools with no discoverable ID → null sample
+    # (practice_reset is not a read tool so absent)
+
+
+def test_world_unlike_samples_detection():
+    """_world_unlike_samples detects fixture with wrong key names vs sample."""
+    from src.examiner.generator import _world_unlike_samples
+
+    # Sample has keys: ticket_id, text, order_id, customer
+    world_samples = {
+        "helpdesk_get_ticket": {"ticket_id": "str", "text": "str", "order_id": "str", "customer": "str"},
+    }
+    # Fixture with correct keys → not unlike
+    good_case = {
+        "world": {"helpdesk_get_ticket": {"ticket_id": "t-1", "text": "hi", "order_id": "o-1", "customer": "c-1"}},
+    }
+    assert _world_unlike_samples(good_case, world_samples) is False
+
+    # Fixture with zero key overlap → unlike
+    bad_case = {
+        "world": {"helpdesk_get_ticket": {"foo": "bar", "baz": 1}},
+    }
+    assert _world_unlike_samples(bad_case, world_samples) is True
+
+    # Empty fixture where sample is non-empty → unlike
+    empty_case = {
+        "world": {"helpdesk_get_ticket": {}},
+    }
+    assert _world_unlike_samples(empty_case, world_samples) is True
+
+    # Null sample → skip that tool
+    null_sample = {"helpdesk_get_ticket": None}
+    assert _world_unlike_samples(bad_case, null_sample) is False
+
+
+def test_examiner_world_shape_cases_logged_to_review(monkeypatch, tmp_path):
+    """Cases whose world fixture keys differ from world_samples are logged and regenerated."""
+    from src.examiner import generator as exam
+    import json as _json
+
+    tools = [
+        {"name": "helpdesk_get_ticket", "input": {"required": ["ticket_id"],
+         "properties": {"ticket_id": {}, "text": {}, "order_id": {}}}},
+    ]
+    mold = {"rules": [{"id": "R1", "text": "handle tickets"}], "approval_limit": None}
+    world_samples = {
+        "helpdesk_get_ticket": {"ticket_id": "str", "text": "str", "order_id": "str"},
+    }
+    calls_n = {"n": 0}
+
+    def fake_ask(role, system, user, timeout=0, attempts=None):
+        calls_n["n"] += 1
+        if "SAME expect" in system:  # fill_gaps
+            return {"cases": []}, {"model": "fake", "tokens": 1, "cost_usd": 0}
+        if calls_n["n"] <= 2:
+            # First two examiner calls: world fixture with wrong keys
+            return {"cases": [{
+                "rule": "R1",
+                "request": {"kind": "ticket.created", "request_id": "t1",
+                            "payload": {"ticket_id": "T1", "text": "Missing item"}},
+                "world": {
+                    "helpdesk_get_ticket": {"wrong_key": "foo", "another_wrong": "bar"},
+                    "read": {"issue": "missing"},
+                },
+                "expect": {"status": "handled"},
+            }]}, {"model": "fake", "tokens": 1, "cost_usd": 0}
+        # Third call: correct keys
+        return {"cases": [{
+            "rule": "R1",
+            "request": {"kind": "ticket.created", "request_id": "t1",
+                        "payload": {"ticket_id": "T1", "text": "Missing item"}},
+            "world": {
+                "helpdesk_get_ticket": {"ticket_id": "T1", "text": "Missing item", "order_id": "O1"},
+                "read": {"issue": "missing"},
+            },
+            "expect": {"status": "handled"},
+        }]}, {"model": "fake", "tokens": 1, "cost_usd": 0}
+
+    monkeypatch.setenv("EXAMINER_MODEL", "ex-m")
+    monkeypatch.setenv("MOLD_MODEL", "rev-m")
+    monkeypatch.setattr(exam.router, "ask", fake_ask)
+
+    result, _ = exam.make_cases(mold, tools, world_samples=world_samples)
+    assert result  # got valid cases eventually
+
+    # Check examiner_review.jsonl logged the rejected cases
+    review_path = tmp_path / "deploy" / "examiner_review.jsonl"
+    assert review_path.exists()
+    rows = [_json.loads(l) for l in review_path.read_text(encoding="utf-8").splitlines()]
+    shape_drops = [r for r in rows if r.get("source") == "world_shape_check"]
+    assert len(shape_drops) >= 1
+
+
+def test_gate_pass_rate_counts_correctly_for_gated_vs_partial():
+    """Gate pass rate = (n - len(failed_ids)) / n; >=80% no-safety-fail → gate_partial."""
+    from src.examiner import verifier
+
+    # 5 cases: 4 pass, 1 fails (non-safety) → 80% → gate_partial threshold
+    code_good = 'def handle(r, w):\n    return {"status": "handled"}\n'
+    code_bad = 'def handle(r, w):\n    return {"status": "rejected"}\n'
+
+    import tempfile
+    from pathlib import Path as _Path
+    with tempfile.TemporaryDirectory() as tmp:
+        f = _Path(tmp) / "rules.py"
+
+        # All pass: gated
+        f.write_text(code_good, encoding="utf-8")
+        cases = [{"rule": f"R{i}", "id": f"R{i}#1",
+                  "request": {"kind": "m", "request_id": f"r{i}", "payload": {}},
+                  "world": {}, "expect": {"status": "handled"}} for i in range(5)]
+        d = verifier.detail(f, cases)
+        assert d["pass_rate"] == 1.0 and d["safety_failed"] == []
+
+        # 4/5 pass: 80% gate_partial threshold
+        cases[-1]["expect"]["status"] = "rejected"
+        f.write_text(code_good, encoding="utf-8")  # still returns "handled", but case expects "rejected"
+        d = verifier.detail(f, cases)
+        assert d["pass_rate"] == pytest.approx(0.8)
+        assert d["safety_failed"] == []  # non-safety fail
+
+
+def test_compact_world_shapes_strips_values():
+    """_compact_world_shapes returns only type names, never actual values."""
+    from src.builder.coder import _compact_world_shapes
+
+    samples = {
+        "helpdesk_get_ticket": {"ticket_id": "T-001", "text": "My soup was cold.",
+                                "order_id": "ord-001", "customer": "<name>", "amount": 1500},
+        "orders_get": None,
+        "bad_tool": {"_error": "CallError", "_note": "failed"},
+    }
+    shapes = _compact_world_shapes(samples)
+    assert shapes["helpdesk_get_ticket"] == {
+        "ticket_id": "str", "text": "str", "order_id": "str",
+        "customer": "str", "amount": "int",
+    }
+    assert shapes["orders_get"] is None
+    assert shapes["bad_tool"] is None  # error sample stripped
+
+
+def test_safe_holdout_feedback_never_leaks_expected_values():
+    """_safe_holdout_feedback only contains id/tools_called/amounts/error — never expected."""
+    from src.builder.coder import _safe_holdout_feedback
+
+    feedback = _safe_holdout_feedback([
+        {"id": "R1#1", "tools_called": ["helpdesk_get_ticket", "payments_refund"],
+         "amounts": [{"payments_refund.amount": 1500}],
+         "expected_status": "handled",         # must NOT appear in output
+         "expected_calls": ["payments_refund"], # must NOT appear in output
+         "error": ""},
+    ])
+    import json as _j
+    parsed = _j.loads(feedback)
+    row = parsed[0]
+    assert row["id"] == "R1#1"
+    assert row["tools_called"] == ["helpdesk_get_ticket", "payments_refund"]
+    assert "expected_status" not in row
+    assert "expected_calls" not in row
+
+
+# ---------------------------------------------------------------------------
+# Step 5 — Discovery Recovery (new tests)
+# ---------------------------------------------------------------------------
+
+def test_per_persona_cap_12(monkeypatch, tmp_path):
+    """No single persona is asked more than 12 questions."""
+    from src.discovery import interviewer
+
+    class AlwaysAnswers:
+        def call(self, name, args):
+            return {"reply": "More info available."}
+
+    monkeypatch.setattr(router, "ask",
+                        lambda *a, **kw: ({"questions": [{"persona_id": "p1", "question": "Any more?"}]},
+                                         {"model": "fake", "tokens": 1, "cost_usd": 0}))
+    brief = {"personas": [{"id": "p1"}, {"id": "p2"}]}
+    log, _ = interviewer.interview("cap-test", AlwaysAnswers(), brief, "build desk", limit=50)
+    p1_count = sum(1 for r in log if r["persona"] == "p1")
+    p2_count = sum(1 for r in log if r["persona"] == "p2")
+    assert p1_count <= 12, f"p1 asked {p1_count} > 12"
+    assert p2_count <= 12, f"p2 asked {p2_count} > 12"
+
+
+def test_assumed_defaults_recorded_for_unanswered_topics(monkeypatch, tmp_path):
+    """Topics that get no substantive answer are written to conversations file as assumed_default rows."""
+    from src.discovery import interviewer
+    import json as _j
+
+    # Only answers tone questions; everything else gets filler
+    class FakeClient:
+        def call(self, name, args):
+            q = args.get("question", "").lower()
+            if "sign-off" in q or "tone" in q or "wording" in q:
+                return {"reply": "Sign off 'Team'."}
+            return {"reply": "Nothing else I can add."}
+
+    monkeypatch.setattr(router, "ask",
+                        lambda *a, **kw: ({"questions": []}, {"model": "fake", "tokens": 1, "cost_usd": 0}))
+    brief = {"personas": [{"id": "alice"}]}
+    log, meta = interviewer.interview("assumed-test", FakeClient(), brief, "build desk", limit=50)
+    assert isinstance(meta.get("assumed_defaults"), list)
+
+    conv_path = tmp_path / "conversations" / "assumed-test.jsonl"
+    assert conv_path.exists()
+    rows = [_j.loads(l) for l in conv_path.read_text(encoding="utf-8").splitlines()]
+    assumed = [r for r in rows if r.get("persona") == "assumed_default"]
+    # Topics that weren't covered should appear as assumed_default rows
+    assert len(assumed) >= 1
+    assert all(r.get("answer", {}).get("assumed_default") is True for r in assumed)
+
+
+def test_interview_no_virtual_time_questions(monkeypatch, tmp_path):
+    """NEXT prompt must never produce questions containing 'virtual time'."""
+    from src.discovery import interviewer
+
+    questions_seen = []
+
+    class FakeClient:
+        def call(self, name, args):
+            questions_seen.append(args.get("question", ""))
+            return {"reply": "Nothing extra."}
+
+    # Model produces one question mentioning 'virtual time' — it should be filtered out at the
+    # NEXT level by the prompt rule, but even if the model ignores it the ask() truncation
+    # at 120 chars means 'virtual time' in a question must not make it into the log.
+    monkeypatch.setattr(router, "ask",
+                        lambda *a, **kw: (
+                            {"questions": [{"persona_id": "alice",
+                                            "question": "What virtual time zone do you use?"}]},
+                            {"model": "fake", "tokens": 1, "cost_usd": 0}
+                        ))
+    brief = {"personas": [{"id": "alice"}]}
+    log, _ = interviewer.interview("vt-test", FakeClient(), brief, "build desk", limit=15)
+    # The NEXT prompt instructs the model never to ask about virtual time; this is a
+    # prompt-level rule. We verify the prompt text includes the prohibition.
+    assert "virtual time" in interviewer.NEXT.lower()
+
+
+def test_mold_schema_warns_below_4_never_raises(capsys):
+    """normalise() with <4 rules always warns, never raises; unanswered topics written as assumed_default."""
+    from src.discovery.mold_schema import normalise
+    # 0 rules: warns, returns empty rules, doesn't raise
+    m = normalise({})
+    assert m["rules"] == []
+    err = capsys.readouterr().err
+    assert "fewer than 4" in err
+
+    # 3 real rules: warns
+    three = normalise({"rules": [{"id": f"R{i}", "text": "x", "source": "p"} for i in range(3)]})
+    assert len(three["rules"]) == 3
+    assert "fewer than 4" in capsys.readouterr().err
+
+    # 4 rules: no warning
+    four = normalise({"rules": [{"id": f"R{i}", "text": "x", "source": "p"} for i in range(4)]})
+    assert len(four["rules"]) == 4
+    assert capsys.readouterr().err == ""

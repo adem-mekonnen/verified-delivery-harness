@@ -8,6 +8,8 @@ rules ([{id, text, source}]), kinds ({kind: {fields, do}}), decisions ([]), appr
 defaults ([{value, reason, inferred: true, default: true}]), open_questions ([]).
 Include EVERY confirmed rule in rules with source set to the persona who said it.
 Mark EVERY gap you filled yourself inside defaults with inferred: true and default: true.
+If assumed_defaults is provided, add one entry per topic to defaults with inferred: true, default: true,
+assumed_default: true, and value = "assumed: <reasonable default for the topic>".
 Preserve EVERY exact number, date, cutoff, time zone, name, channel, currency unit, and exception from the answers.
 If current_mold is given, apply only the change and state the virtual time each new rule takes effect: use the exact virtual time
 from the change text (or the change order's virtual_now when the text gives none). Never invent relative phrasings such as
@@ -89,6 +91,9 @@ def _compact_context(context: dict) -> dict:
         out["virtual_now"] = context["virtual_now"]
     if context.get("note"):
         out["note"] = context["note"]
+    # Pass through assumed_defaults from interview metadata so MOLD marks them
+    if context.get("assumed_defaults"):
+        out["assumed_defaults"] = context["assumed_defaults"]
     return out
 
 def make_mold(context: dict):

@@ -58,6 +58,7 @@ in "active". Rules:
   10. Scheduled jobs and reports (when they run and what they produce).
   11. What a new person would get wrong here.
 - A reply starting "At HH:MM:" signals a scheduled job: follow up with what it must contain and where it goes.
+- Do NOT list multiple topics in a single question. Ask about ONLY the first unanswered topic from the list above.
 Return {"questions": [{"persona_id": str, "question": str}]}."""
 
 FILLER = re.compile(r"what would you like to know\??\s*$", re.I)
@@ -113,11 +114,13 @@ def _followup_for(text: str) -> tuple[str, str] | None:
 
 def interview(product, client, brief, request, limit=50):
     limit = min(max(int(limit or 50), 1), 50)
+    PER_PERSONA_CAP = 12  # max questions per persona so no one persona monopolises the budget
     people = [p for p in (brief.get("personas") or brief.get("people") or []) if isinstance(p, dict)]
     pid = lambda p: p.get("id") or p.get("persona_id") or p.get("personaId") or p.get("slug")
     ids = [pid(p) for p in people if pid(p)]
     log, tokens, costs, model = [], 0, 0.0, "none"
     seen = {i: set() for i in ids}; stale = {i: 0 for i in ids}; offers = {i: [] for i in ids}; asked = {i: [] for i in ids}
+    per_persona_count = {i: 0 for i in ids}
     last = {}
     sched = {i: set() for i in ids}
     followed = {i: set() for i in ids}
@@ -128,9 +131,12 @@ def interview(product, client, brief, request, limit=50):
         q = q.strip()[:120]
         if not q or len(log) >= limit or q.lower() in {x.lower() for x in asked[i]}:
             return
+        if per_persona_count[i] >= PER_PERSONA_CAP:
+            return  # per-persona cap reached
         if topic:
             asked_topics.add(topic)
         asked[i].append(q)
+        per_persona_count[i] += 1
         try:
             a = client.call("ask_person", {"persona_id": i, "question": q})
         except Exception as e:
@@ -210,8 +216,16 @@ def interview(product, client, brief, request, limit=50):
             target = ids[idx % len(ids)]
             ask(target, tq, allow_followup=False, topic=tk)
 
+    # Record any topics still unanswered as assumed_default rows so the mold can mark them.
+    still_unanswered = [tk for tk, _ in TOPICS if tk not in covered_topics]
+    for tk in still_unanswered:
+        db.append("conversations", f"{product}.jsonl",
+                  {"persona": "assumed_default", "topic": tk,
+                   "question": f"[no answer obtained for topic: {tk}]",
+                   "answer": {"assumed_default": True, "topic": tk}})
+
     print(f"[interview] {len(log)} questions; new-fact answers per person: " + ", ".join(f"{i}={len(seen[i])}" for i in ids), flush=True)
-    return log, {"model": model, "tokens": tokens, "cost_usd": costs}
+    return log, {"model": model, "tokens": tokens, "cost_usd": costs, "assumed_defaults": still_unanswered}
 
 
 def _touched_personas(people: list[dict], change_text: str, current_mold: dict | None) -> list[dict]:

@@ -446,6 +446,10 @@ async def _main():
         raise SystemExit("Set RELAY_KEY in .env")
     url = os.getenv("RELAY_URL", URL)
     pin_dns(url)
+    # Validate model configuration before accepting any work.
+    from plugins.pi_router import router as _router
+    for warn in _router.validate_startup_models():
+        print(warn, flush=True)
     try:
         _describe()
     except Exception as e:

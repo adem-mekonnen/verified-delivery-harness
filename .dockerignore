@@ -4,5 +4,17 @@
 node_modules
 data
 workspaces
+holdouts
+verified-delivery-holdouts
+deliveries
+ledger
+conversations
+changes
+mold
+deploy
 **/__pycache__
 *.log
+.pytest_cache
+out*.txt
+debug_out*.txt
+test_out.txt

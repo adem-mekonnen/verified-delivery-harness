@@ -133,6 +133,28 @@ def guard():
 
 
 # ---------------------------------------------------------------------------
+# Startup model validation
+# ---------------------------------------------------------------------------
+
+BUILD_ROLES = ("MOLD", "EXAMINER", "BUILDER", "READER")
+
+
+def validate_startup_models() -> list[str]:
+    """Check all build roles have a valid model configured.  Returns a list of
+    warning strings (empty = all good).  Never raises; never makes a network call."""
+    warnings = []
+    for role in BUILD_ROLES:
+        m = model_for(role)
+        if not m:
+            warnings.append(f"[startup] WARNING: no valid model configured for role {role}; "
+                            f"builds will fail when this role is needed")
+        elif _is_invalid_model(m):
+            warnings.append(f"[startup] WARNING: {role} model id is invalid (placeholder or malformed); "
+                            f"builds will fail")
+    return warnings
+
+
+# ---------------------------------------------------------------------------
 # Cost lookup
 # ---------------------------------------------------------------------------
 

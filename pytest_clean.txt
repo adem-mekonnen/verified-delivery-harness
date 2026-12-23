@@ -1,0 +1,8 @@
+Could not find platform independent libraries <prefix>
+WARN: Could not find the standard library directory! sys.prefix is set to D:\TR2\verified-delivery-harness-final\verified-delivery-harness\.venv, is this correct?
+........................................................................ [ 62%]
+...........................................                              [100%]D:\TR2\verified-delivery-harness-final\verified-delivery-harness\.venv\Lib\site-packages\_pytest\cacheprovider.py:487: PytestCacheWarning: could not create cache path d:\TR2\verified-delivery-harness-final\verified-delivery-harness\.pytest_cache\v\cache\nodeids: [WinError 183] Cannot create a file when that file already exists: 'd:\\TR2\\verified-delivery-harness-final\\verified-delivery-harness\\.pytest_cache\\v\\cache'
+  config.cache.set("cache/nodeids", sorted(str(n) for n in self.cached_nodeids))
+
+115 passed in 67.89s (0:01:07)
+DONE 

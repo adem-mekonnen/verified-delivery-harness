@@ -2,6 +2,22 @@
 import json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
+
+def _subprocess_env() -> dict | None:
+    """Build a safe environment for the verifier subprocess.
+
+    Returns the full outer environment with known secret variables stripped.
+    We do NOT restrict to PATH+SYSTEMROOT because the venv Python needs the
+    same path configuration that the outer process has to find its stdlib.
+    Secret tokens and API keys are removed so the sandboxed rules.py cannot
+    exfiltrate them even if it tries to read os.environ.
+    """
+    secret_re = re.compile(
+        r"(TOKEN|API_KEY|SECRET|PASSWORD|PASSPHRASE|PRIVATE|CREDENTIALS?|AUTH)",
+        re.I,
+    )
+    return {k: v for k, v in os.environ.items() if not secret_re.search(k)}
+
 RUNNER = r'''
 import sys, json, runpy
 job = json.load(sys.stdin)
@@ -118,10 +134,10 @@ def passes(case, got, mold: dict | None = None) -> bool:
 def detail(path: Path, cases, quiet: bool = False, mold: dict | None = None) -> dict:
     """failed rule/case ids, pass rate, crash messages, safety failures, and expectation-free holdout summaries.
     Each case runs twice to catch inconsistency."""
-    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
+    env = _subprocess_env()
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            p = subprocess.run([sys.executable, "-I", "-c", RUNNER], cwd=tmp, env=env, capture_output=True, text=True,
+            p = subprocess.run([sys.executable, "-s", "-c", RUNNER], cwd=tmp, env=env, capture_output=True, text=True,
                                input=json.dumps({"path": str(path.resolve()), "cases": cases * 2}), timeout=60)
             out = json.loads(p.stdout.rsplit("\n@@", 1)[1])
         except (subprocess.TimeoutExpired, IndexError, ValueError):
@@ -173,10 +189,10 @@ def dev_results(path: Path, cases) -> list[dict]:
     """Run DEV cases only and return expectations + actual results (safe to show the builder)."""
     if not cases:
         return []
-    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
+    env = _subprocess_env()
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            p = subprocess.run([sys.executable, "-I", "-c", RUNNER], cwd=tmp, env=env, capture_output=True, text=True,
+            p = subprocess.run([sys.executable, "-s", "-c", RUNNER], cwd=tmp, env=env, capture_output=True, text=True,
                                input=json.dumps({"path": str(path.resolve()), "cases": cases}), timeout=60)
             out = json.loads(p.stdout.rsplit("\n@@", 1)[1])
         except (subprocess.TimeoutExpired, IndexError, ValueError):

@@ -7,3 +7,6 @@ __pycache__/
 workspaces/*
 !workspaces/.gitkeep
 verified-delivery-holdouts/
+*.db
+*.db-wal
+*.db-shm

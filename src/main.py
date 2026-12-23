@@ -27,6 +27,9 @@ def main():
     os.environ.setdefault("KILL_FILE", str(settings.data() / "KILL"))
     os.environ["TRANSPORT"] = t
     if t == "https":
+        from plugins.pi_router import router as _router
+        for warn in _router.validate_startup_models():
+            print(warn, flush=True)
         import uvicorn
         if not os.getenv("REGISTRATION_SECRET"):
             print("WARNING: REGISTRATION_SECRET is not set; every /mcp call will be rejected")

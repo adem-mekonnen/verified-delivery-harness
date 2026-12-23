@@ -222,8 +222,52 @@ def set_status(oid, run, **patch):
     s.put(k, {**(s.get(k) or {}), "order_id": oid, "run_id": run, **patch})
     db.store().put(f"order:{run}:{oid}", s.get(k))
 
+def _mask_value(v):
+    """Mask a leaf value: keep type/structure, replace personal data with placeholders."""
+    if isinstance(v, str):
+        # Email
+        if re.search(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", v):
+            return "<email>"
+        # Looks like a full name (two capitalised words)
+        if re.match(r"^[A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20}$", v.strip()):
+            return "<name>"
+        # Street address
+        if re.search(r"\b\d+\s+[A-Z][a-z]+\s+(Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|Close|Court|Ct|Way|Place|Pl)\b", v, re.I):
+            return "<address>"
+        # Looks like a customer/user ID containing personal info pattern — keep if looks like a system ID
+        return v
+    if isinstance(v, dict):
+        return {k: _mask_value(val) for k, val in v.items()}
+    if isinstance(v, list):
+        return [_mask_value(item) for item in v]
+    return v
+
+def _extract_ids_from_brief(brief: dict) -> dict[str, list]:
+    """Extract potential IDs from the brief to use when calling read tools.
+    Returns {field_suffix: [id_values]} e.g. {"ticket_id": ["t-001"], "order_id": ["ord-123"]}."""
+    ids: dict[str, list] = {}
+    def _walk(obj, depth=0):
+        if depth > 5:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = k.lower()
+                if kl.endswith("_id") or kl.endswith("id"):
+                    if isinstance(v, (str, int)) and v:
+                        ids.setdefault(kl, [])
+                        if v not in ids[kl]:
+                            ids[kl].append(v)
+                elif isinstance(v, (dict, list)):
+                    _walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item, depth + 1)
+    _walk(brief)
+    return ids
+
 def survey(client):
-    """What the world offers: the brief, exact tool schemas, and one-shot practice reads (reset afterwards)."""
+    """What the world offers: the brief, exact tool schemas, one-shot practice reads (reset afterwards),
+    and structured world samples saved for the examiner."""
     brief = client.call("view")
     raw_tools = client.tools()
     has_reset = any(t.get("name") == "practice_reset" for t in raw_tools)
@@ -232,13 +276,56 @@ def survey(client):
              if t["name"] not in ("view", "ask_person", "mark_build_complete", "report_change_live", "practice_reset")]
     samples = {}
     did_read = False
+
+    # Extract IDs from brief to try with read tools that have required args
+    brief_ids = _extract_ids_from_brief(brief)
+
     for t in tools:
-        if READ.search(t["name"]) and not (t.get("input") or {}).get("required"):
-            try:
-                samples[t["name"]] = str(client.call(t["name"], {}))[:2000]
-                did_read = True
-            except Exception:
-                pass
+        tname = t["name"]
+        inp = t.get("input") or {}
+        required = inp.get("required") or []
+        if not READ.search(tname):
+            continue
+        try:
+            if not required:
+                # No required args: call directly
+                result = client.call(tname, {})
+            else:
+                # Build args from brief IDs — match required arg names against brief_ids
+                args = {}
+                for req_arg in required:
+                    if req_arg == "idempotency_key":
+                        continue
+                    arg_lower = req_arg.lower()
+                    # Try exact match first, then suffix match
+                    if arg_lower in brief_ids:
+                        args[req_arg] = brief_ids[arg_lower][0]
+                    else:
+                        for k, v in brief_ids.items():
+                            if k.endswith(arg_lower) or arg_lower.endswith(k.rstrip("_id")):
+                                args[req_arg] = v[0]
+                                break
+                if len(args) < len([r for r in required if r != "idempotency_key"]):
+                    # Couldn't find all required IDs — store null sample
+                    samples[tname] = None
+                    continue
+                result = client.call(tname, args)
+            if isinstance(result, dict):
+                samples[tname] = _mask_value(result)
+            elif isinstance(result, list):
+                samples[tname] = [_mask_value(item) for item in result[:3]]
+            else:
+                samples[tname] = result
+            did_read = True
+        except Exception as e:
+            samples[tname] = {"_error": type(e).__name__, "_note": "tool call failed during survey"}
+
+    # Mark tools with no discoverable ID with a null sample
+    for t in tools:
+        tname = t["name"]
+        if tname not in samples and READ.search(tname):
+            samples[tname] = None
+
     if did_read and has_reset:
         try:
             client.call("practice_reset", {})
@@ -336,6 +423,11 @@ def build(o: dict):
         set_status(oid, run, state="discovering")
         current_stage = "survey"
         brief, tools, samples = survey(client) if client else ({}, [], {})
+        # Save world samples (masked) for examiner and builder
+        world_samples_path = repo / "world_samples.json"
+        if samples:
+            world_samples_path.write_text(json.dumps(samples, indent=2, default=str), encoding="utf-8")
+        world_samples = samples if isinstance(samples, dict) else {}  # structured dict: {tool_name: masked_result | None}
         if client:
             if change and live:
                 log = stage("discovery", lambda: interviewer.interview_change(
@@ -345,7 +437,8 @@ def build(o: dict):
         else:
             log = o.get("answers", [])
         context = {"request": o["request_text"], "brief": brief, "interview": log, "world_tools": tools,
-                   "samples": samples, "current_mold": live and live["mold"], "virtual_now": o.get("virtual_now")}
+                   "samples": samples, "world_samples": world_samples,
+                   "current_mold": live and live["mold"], "virtual_now": o.get("virtual_now")}
         if not client:
             context["note"] = "Chat client: no world tools. Facts arrive in payload.text and payload fields; kind is 'message'."
         mold = stage("mold", lambda: generator.make_mold(context))
@@ -357,9 +450,12 @@ def build(o: dict):
         set_status(oid, run, state="testing")
         def _examine():
             try:
-                return examiner.make_cases(mold, tools, interview=log)
+                return examiner.make_cases(mold, tools, interview=log, world_samples=world_samples)
             except TypeError:
-                return examiner.make_cases(mold, tools)
+                try:
+                    return examiner.make_cases(mold, tools, interview=log)
+                except TypeError:
+                    return examiner.make_cases(mold, tools)
         new_cases = stage("examine", _examine)
         dev_cases, new_holdouts = examiner.split_cases(new_cases)
         # Change orders re-run the FULL previous holdout set plus new cases for the changed rule.
@@ -403,6 +499,7 @@ def build(o: dict):
                             dev_cases=dev_cases, dev_feedback=dev_feedback,
                             interview=log, change_text=change_text,
                             failed_summaries=failed_summaries_for_builder,
+                            world_samples=world_samples,
                         )
                     except TypeError:
                         return coder.write_code(mold, tools, prev_for_attempt, feedback)

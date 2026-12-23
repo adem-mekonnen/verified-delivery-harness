@@ -173,8 +173,30 @@ def _safe_holdout_feedback(failed_summaries: list[dict]) -> str:
     return json.dumps(rows, default=str)
 
 
+def _compact_world_shapes(world_samples: dict) -> dict:
+    """Extract only the shape (key names and types) from world_samples for the builder.
+    Never includes actual values — just the structure so the builder knows what keys to expect."""
+    def _shape(val):
+        if val is None:
+            return None
+        if isinstance(val, dict):
+            return {k: _shape(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [_shape(val[0])] if val else []
+        return type(val).__name__
+    out = {}
+    for tool, sample in (world_samples or {}).items():
+        if sample is None:
+            out[tool] = None
+        elif isinstance(sample, dict) and sample.get("_error"):
+            out[tool] = None  # call failed during survey
+        else:
+            out[tool] = _shape(sample)
+    return out
+
+
 def write_code(mold, tools, previous="", feedback="", dev_cases=None, dev_feedback="",
-               interview=None, change_text="", failed_summaries=None):
+               interview=None, change_text="", failed_summaries=None, world_samples=None):
     payload = {"mold": mold, "world_tools": _compact_tools_for_builder(tools)}
     if interview:
         payload["interview"] = interview[-50:]
@@ -182,6 +204,9 @@ def write_code(mold, tools, previous="", feedback="", dev_cases=None, dev_feedba
         payload["dev_cases"] = dev_cases
     if change_text:
         payload["change_request"] = change_text
+    if world_samples:
+        # Include only shapes (key names, types) — no masked personal data values
+        payload["world_shapes"] = _compact_world_shapes(world_samples)
     user = json.dumps(payload, ensure_ascii=False)
     if previous:
         mode = ("Apply this change request to the live code below "
